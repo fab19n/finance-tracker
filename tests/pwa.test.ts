@@ -108,12 +108,18 @@ function pretendPc() {
     assets: new Set<string>(),
     asked: [] as string[],
     custom: new Map<string, () => Response>(),
+    /** The signal each request was made with, if any: how a test sees the worker let go of a connection (or not). */
+    signals: new Map<string, AbortSignal>(),
   };
-  const network = async (request: Asked): Promise<Response> => {
+  const network = async (request: Asked, init?: { signal?: AbortSignal }): Promise<Response> => {
     const p = pathOf(request);
     pc.asked.push(p);
+    if (init?.signal) pc.signals.set(p, init.signal);
     if (!pc.up) throw new TypeError("Failed to fetch");
-    if (pc.silent && p !== "/offline.html") return new Promise<Response>(() => {});
+    if (pc.silent && p !== "/offline.html") {
+      // as a real fetch does: it stays pending for ever, unless whoever asked gives up on it
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+    }
     const custom = pc.custom.get(p);
     if (custom) return custom();
     if (pc.assets.has(p)) return script();
@@ -175,6 +181,7 @@ function loadWorker(network: (request: Asked) => Promise<Response>) {
     Date,
     setTimeout,
     clearTimeout,
+    AbortController,
   });
   const names = () => [...stores.keys()];
   const cache = (startsWith: string) => stores.get(names().find((n) => n.startsWith(startsWith)) ?? "");
@@ -196,7 +203,9 @@ function fire(worker: Worker, type: string, event: Record<string, unknown> = {})
   };
 }
 const navigate = (p: string) => ({ request: { method: "GET", mode: "navigate", url: `${ORIGIN}${p}` } });
-const subrequest = (p: string, over: Record<string, unknown> = {}) => ({ request: { method: "GET", mode: "cors", url: `${ORIGIN}${p}`, ...over } });
+const subrequest = (p: string, over: Record<string, unknown> = {}) => ({ request: { method: "GET", mode: "cors", url: `${ORIGIN}${p}`, headers: new Headers(), ...over } });
+/** What Next asks for when a link is tapped (or prefetched): the new page's data, marked with the RSC header. */
+const pageData = (p: string) => subrequest(p, { headers: new Headers({ RSC: "1" }) });
 
 async function installed(extra: (pc: ReturnType<typeof pretendPc>["pc"]) => void = () => {}) {
   const { pc, network } = pretendPc();
@@ -430,19 +439,122 @@ describe("the service worker (public/sw.js)", () => {
     });
   });
 
+  // A tap on a tab doesn't load a page: the app asks for the new page's data and only loads the page whole (which the
+  // worker answers with the saved copy) if that request FAILS. A sleeping PC never fails it, so the Add page never opened.
+  describe("a page's data (what a tap on a link asks for)", () => {
+    const watch = (responded: Promise<unknown>) => {
+      const state = { outcome: "waiting" };
+      void responded.then(
+        () => (state.outcome = "answered"),
+        () => (state.outcome = "failed"),
+      );
+      return state;
+    };
+
+    it("gives up on a PC that never answers, after the four seconds a page gets, and lets go of the connection", async () => {
+      vi.useFakeTimers();
+      const { pc, worker } = await installed();
+      pc.silent = true;
+      const state = watch(fire(worker, "fetch", pageData("/?_rsc=abc")).responded!);
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(state.outcome).toBe("waiting");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.outcome).toBe("failed");
+      expect(pc.signals.get("/?_rsc=abc")?.aborted).toBe(true);
+    });
+
+    it("having met that silence, shows the saved page under a second later, not four more", async () => {
+      vi.useFakeTimers();
+      const { pc, worker } = await installed((pc) => pc.pages.set("/", "<html><head></head><body>add</body></html>"));
+      await fire(worker, "fetch", navigate("/")).settled();
+      pc.silent = true;
+      watch(fire(worker, "fetch", pageData("/?_rsc=abc")).responded!);
+      await vi.advanceTimersByTimeAsync(4_000);
+
+      const page = fire(worker, "fetch", navigate("/")).responded!;
+      const state = watch(page);
+      await vi.advanceTimersByTimeAsync(800);
+      expect(state.outcome).toBe("answered");
+      expect(await text(await page)).toContain("add");
+    });
+
+    it("once the app has found the PC gone, waits under a second", async () => {
+      vi.useFakeTimers();
+      const { pc, worker } = await installed();
+      pc.silent = true;
+      fire(worker, "message", { data: { type: "pc-gone" } });
+      const state = watch(fire(worker, "fetch", pageData("/plan?_rsc=abc")).responded!);
+      await vi.advanceTimersByTimeAsync(799);
+      expect(state.outcome).toBe("waiting");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state.outcome).toBe("failed");
+    });
+
+    it("hands on a live PC's answer as it is, keeps nothing, and never cuts off an answer that has started", async () => {
+      vi.useFakeTimers();
+      const answer = new Response("1:data", { headers: { "content-type": "text/x-component" } });
+      const { pc, worker } = await installed((pc) => pc.custom.set("/plan?_rsc=abc", () => answer));
+      const event = fire(worker, "fetch", pageData("/plan?_rsc=abc"));
+      expect(await event.responded).toBe(answer);
+      await event.settled();
+      await vi.advanceTimersByTimeAsync(60_000); // the body may still be streaming: the wait is only for it to start
+      expect(pc.signals.get("/plan?_rsc=abc")?.aborted).toBe(false);
+      expect(worker.cache("money-tracker-pages")?.size ?? 0).toBe(0);
+      expect(worker.cache("money-tracker-static")?.size ?? 0).toBe(0);
+    });
+
+    it("an answer means the PC is back: the next page gets the full wait again", async () => {
+      vi.useFakeTimers();
+      const { pc, worker } = await installed((pc) => {
+        pc.pages.set("/plan", "<html><head></head><body>plan</body></html>");
+        pc.custom.set("/plan?_rsc=abc", () => new Response("1:data"));
+      });
+      await fire(worker, "fetch", navigate("/plan")).settled();
+      fire(worker, "message", { data: { type: "pc-gone" } });
+      await fire(worker, "fetch", pageData("/plan?_rsc=abc")).responded;
+      pc.silent = true;
+      const state = watch(fire(worker, "fetch", navigate("/plan")).responded!);
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(state.outcome).toBe("waiting");
+    });
+
+    it("but a proxy's 'bad gateway' is not the PC being back", async () => {
+      vi.useFakeTimers();
+      const { pc, worker } = await installed((pc) => {
+        pc.pages.set("/plan", "<html><head></head><body>plan</body></html>");
+        pc.custom.set("/plan?_rsc=abc", () => new Response("Bad Gateway", { status: 502 }));
+      });
+      await fire(worker, "fetch", navigate("/plan")).settled();
+      fire(worker, "message", { data: { type: "pc-gone" } });
+      // passed through: the app takes any error answer as "load the page whole", which then shows the saved copy
+      expect(((await fire(worker, "fetch", pageData("/plan?_rsc=abc")).responded) as Response).status).toBe(502);
+      pc.silent = true;
+      const state = watch(fire(worker, "fetch", navigate("/plan")).responded!);
+      await vi.advanceTimersByTimeAsync(800);
+      expect(state.outcome).toBe("answered");
+    });
+
+    it("a PC that refuses the connection fails at once, as it did", async () => {
+      const { pc, worker } = await installed();
+      pc.up = false;
+      await expect(fire(worker, "fetch", pageData("/?_rsc=abc")).responded).rejects.toThrow();
+    });
+  });
+
   describe("everything else is not its business", () => {
-    it("a save, the sync, the ping, a lookup, a page's data, another site: untouched", async () => {
+    it("a save, the sync, the ping, a lookup, another site: untouched", async () => {
       const { worker } = await installed();
       const untouched = [
         { request: { method: "POST", mode: "cors", url: `${ORIGIN}/sync/entries` } },
+        // a Server Action is a POST that carries the RSC header too: it must never be given up on, only fail by itself
+        { request: { method: "POST", mode: "cors", url: `${ORIGIN}/`, headers: new Headers({ RSC: "1" }) } },
         { request: { method: "POST", mode: "same-origin", url: `${ORIGIN}/` } },
         // a plain form submission is a POST that navigates: answering it with a saved page would pretend it was sent
         { request: { method: "POST", mode: "navigate", url: `${ORIGIN}/login` } },
         subrequest("/sync/entries"),
         subrequest("/ping", { mode: "cors" }),
         subrequest("/transactions/lookalikes?type=expense"),
-        subrequest("/dashboard?_rsc=abc", { headers: { rsc: "1" } }),
-        { request: { method: "GET", mode: "cors", url: "https://elsewhere.test/script.js" } },
+        { request: { method: "GET", mode: "cors", url: "https://elsewhere.test/script.js", headers: new Headers({ RSC: "1" }) } },
       ];
       for (const e of untouched) expect(fire(worker, "fetch", e).responded, e.request.url).toBeUndefined();
     });

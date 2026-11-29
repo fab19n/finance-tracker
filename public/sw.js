@@ -5,12 +5,13 @@
  *  - PAGES: every page you open is kept as it was last seen. When the PC doesn't answer, the phone shows that copy, marked
  *    with when it was saved so the app can say so (window.__MT_SAVED_AT). A page you have never opened shows /offline.html.
  *  - SCRIPTS and styles under /_next/static are named after their contents, so a copy is good for ever and is kept.
+ *  - A PAGE'S DATA (what a tap on a link asks for) is never kept or made up. It only gets a time limit: see pageData.
  *  - NOTHING ELSE is touched: saving an entry, sending the outbox, looking something up. Those go to the PC or fail loudly.
  *    Entries typed while the PC is gone are kept by the app itself, in its own storage (src/lib/offline), never here.
  *
  * Changed offline.html, or these caching rules? Bump VERSION, so every phone starts afresh.
  */
-const VERSION = "v8";
+const VERSION = "v9";
 const SHELL = `money-tracker-shell-${VERSION}`;
 const PAGES = `money-tracker-pages-${VERSION}`;
 const STATIC = `money-tracker-static-${VERSION}`;
@@ -64,8 +65,10 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(keptForGood(event, request));
   } else if (url.pathname.startsWith("/pwa/") || url.pathname === "/manifest.webmanifest" || url.pathname === "/favicon.ico") {
     event.respondWith(freshOrKept(event, request));
+  } else if (request.headers.get("rsc") === "1") {
+    event.respondWith(pageData(request));
   }
-  // Anything else (a page's data, a lookup, the sync, the ping) is not ours: it goes to the PC or fails.
+  // Anything else (a lookup, the sync, the ping) is not ours: it goes to the PC or fails.
 });
 
 self.addEventListener("message", (event) => {
@@ -82,7 +85,7 @@ self.addEventListener("message", (event) => {
 async function openPage(event, request, url) {
   const key = pageKey(url);
   try {
-    const response = await within(Date.now() < pcGoneUntil ? WAIT_FOR_GONE_PC_MS : WAIT_FOR_PC_MS, fetch(request));
+    const response = await within(patience(), fetch(request));
     if (gatewayFailure(response)) throw new Error("the app isn't running behind its proxy");
     if (worthKeeping(response, url)) event.waitUntil(keepPage(key, response.clone()));
     return response;
@@ -91,6 +94,9 @@ async function openPage(event, request, url) {
     return (await keptPage(key)) || (await offlinePage());
   }
 }
+
+/** How long to wait for the PC to answer: much less while there is good reason to think it is gone. */
+const patience = () => (Date.now() < pcGoneUntil ? WAIT_FOR_GONE_PC_MS : WAIT_FOR_PC_MS);
 
 /**
  * A proxy in front of the app (tailscale serve) answers 502/503/504 when the APP isn't running, which is what you get after
@@ -139,6 +145,31 @@ function plainHeaders(source) {
   const headers = new Headers(source);
   for (const name of ["content-encoding", "content-length", "transfer-encoding"]) headers.delete(name);
   return headers;
+}
+
+// ---- a page's data -------------------------------------------------------------------------------------------------
+
+/**
+ * A tap on a link doesn't load a page. The app asks for the new page's data and draws it itself, and only if that request
+ * FAILS does it load the page whole (which openPage answers, with the saved copy if need be). The request has no time
+ * limit of its own, and a sleeping PC doesn't fail it, it just never answers: a tap on Add did nothing, or left an empty
+ * page. So give up on it here. The app gets the PC's answer exactly as it came, or a failure: never a copy.
+ */
+async function pageData(request) {
+  const giveUp = new AbortController();
+  const timer = setTimeout(() => {
+    // Remember the silence, so the page load that follows doesn't wait the full time all over again.
+    pcGoneUntil = Date.now() + PC_GONE_FOR_MS;
+    giveUp.abort(); // also frees the connection: a few left hanging would hold up everything behind them
+  }, patience());
+  try {
+    const response = await fetch(request, { signal: giveUp.signal });
+    if (!gatewayFailure(response)) pcGoneUntil = 0; // an answer: the PC is there
+    return response;
+  } finally {
+    // The limit is for the answer to START. Its body may stream for a while after, and must not be cut off.
+    clearTimeout(timer);
+  }
 }
 
 // ---- scripts, styles, icons ----------------------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WireEntry } from "@/lib/entry-shape";
-import { createOfflineStore, failed, pending, type OfflineDeps } from "@/lib/offline/offline-store";
+import { createOfflineStore, failed, pending, tapWouldWipeForm, type OfflineDeps } from "@/lib/offline/offline-store";
 import { memoryStore, type OutboxStore } from "@/lib/offline/outbox-store";
 import { syncOutbox } from "@/lib/offline/sync-engine";
 import type { EntryLabels, PostFn } from "@/lib/offline/types";
@@ -504,5 +504,20 @@ describe("the store as something a screen can watch", () => {
     const { s } = phone();
     expect(s.getServerSnapshot()).toMatchObject({ ready: false, connection: "unknown", entries: [], editingId: null });
     expect(s.getServerSnapshot()).toBe(s.getServerSnapshot());
+  });
+});
+
+describe("tapping Add while already on Add", () => {
+  const plain = { pathname: "/", search: "" };
+
+  it("does nothing unless the PC is known to be there: a reload would wipe what is half typed", () => {
+    expect(tapWouldWipeForm(plain, "offline")).toBe(true);
+    expect(tapWouldWipeForm(plain, "unknown")).toBe(true); // not found out yet: a sleeping PC takes seconds to be noticed
+    expect(tapWouldWipeForm(plain, "online")).toBe(false);
+  });
+
+  it("still gets you to the Add page from anywhere else, and to an empty form from a duplicated entry", () => {
+    expect(tapWouldWipeForm({ pathname: "/dashboard", search: "" }, "offline")).toBe(false);
+    expect(tapWouldWipeForm({ pathname: "/", search: "?copy=12" }, "offline")).toBe(false);
   });
 });

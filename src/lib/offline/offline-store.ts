@@ -68,6 +68,14 @@ const IMMEDIATE_MS = 6000;
 /** How long "Sent 2 entries" stays up. */
 const SENT_NOTICE_MS = 6000;
 
+/**
+ * Tapping Add while ON the plain Add page only fetches the same page afresh. With the PC away that ends in a full reload,
+ * which would wipe a half-typed entry, so unless the PC is known to be there the tap should do nothing. "/?copy=12" is
+ * another page: from there the tap is how you get an empty form, so it goes through.
+ */
+export const tapWouldWipeForm = (at: { pathname: string; search: string }, connection: Connection) =>
+  at.pathname === "/" && at.search === "" && connection !== "online";
+
 export const pending = (s: OfflineState) => s.entries.filter((e) => e.status === "pending");
 export const failed = (s: OfflineState) => s.entries.filter((e) => e.status === "failed");
 

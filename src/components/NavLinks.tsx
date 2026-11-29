@@ -3,8 +3,15 @@
 import { Plus } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { DuoIcon, type DuoName } from "@/components/DuoIcon";
+import { offlineStore } from "@/lib/offline/browser";
+import { tapWouldWipeForm } from "@/lib/offline/offline-store";
+
+/** For both Add buttons: don't reload the form out from under someone who is already on it with the PC away. */
+function keepTypedEntry(event: MouseEvent) {
+  if (tapWouldWipeForm(window.location, offlineStore().getSnapshot().connection)) event.preventDefault();
+}
 
 /**
  * The tab bar: Home (the Dashboard, the landing page), Activity, a larger centre Add button, Accounts, More. Plan,
@@ -64,7 +71,7 @@ export function BottomNavView({ pathname }: { pathname: string }) {
         {LEFT.map((i) => (
           <Tab key={i.href} {...i} active={lit === i.href} pathname={pathname} />
         ))}
-        <Link href="/" aria-label="Add an entry" aria-current={onAdd ? "page" : undefined} className={`flex flex-col items-center gap-1 text-[11px] font-bold ${onAdd ? "text-nav-strong" : "text-nav-fg"}`}>
+        <Link href="/" onClick={keepTypedEntry} aria-label="Add an entry" aria-current={onAdd ? "page" : undefined} className={`flex flex-col items-center gap-1 text-[11px] font-bold ${onAdd ? "text-nav-strong" : "text-nav-fg"}`}>
           <span
             className={`-mt-6 grid size-14 place-items-center rounded-full bg-accent text-accent-fg ring-[5px] ring-background ${onAdd ? "outline-2 outline-offset-[5px] outline-nav-focus" : ""}`}
           >
@@ -102,6 +109,7 @@ export function SidebarNavView({ pathname }: { pathname: string }) {
     <nav aria-label="Main" className="flex flex-1 flex-col gap-1.5">
       <Link
         href="/"
+        onClick={keepTypedEntry}
         aria-current={lit === "/" ? "page" : undefined}
         className={`btn-primary mb-2 min-h-[50px] w-full !text-sm !font-extrabold ${lit === "/" ? "outline-2 outline-offset-2 outline-nav-focus" : ""}`}
       >
