@@ -55,6 +55,13 @@ describe("findLookalikes", () => {
     expect(ask({ date: "2026-10-06" })).toEqual([]);
   });
 
+  it("also compares with the day the card was used, when the bank printed it (as the importer does)", () => {
+    const id = imported({ date: "2026-10-13", note: "POS DEBIT 20261009TEST GROCER KL T1 09/10/2026 5411 TEST GROCER" });
+    expect(ids(ask({ date: "2026-10-09" }))).toEqual([id]); // four days before it posted, the day the card was used
+    expect(ids(ask({ date: "2026-10-08" }))).toEqual([id]);
+    expect(ask({ date: "2026-10-07" })).toEqual([]);
+  });
+
   it("ignores entries you typed yourself: only the bank's lines can be the same purchase twice", () => {
     put({ item: "Lunch" });
     expect(ask()).toEqual([]);

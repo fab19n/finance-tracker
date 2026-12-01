@@ -5,8 +5,9 @@ import { shiftDays } from "@/lib/dates";
 import { formatRM } from "@/lib/money";
 import { selectBills } from "@/lib/queries/plan";
 import { selectShares } from "@/lib/queries/shares";
-import type { PreviewOk, PreviewResult } from "./api-types";
+import type { BookEntry, PreviewOk, PreviewResult } from "./api-types";
 import { classifyRows, type ExistingTx, type SavedRule } from "./classify";
+import { CARD_DAYS, CARD_POSTING_DAYS, TRANSFER_DAYS } from "./match";
 import { booksBalanceBefore } from "./books";
 import { countEntriesBefore } from "./commit";
 import { learnFromHistory } from "./history";
@@ -177,9 +178,13 @@ export async function buildPreview(db: DB, input: PreviewInput): Promise<Preview
       toAccountId: transactions.toAccountId,
       importKey: transactions.importKey,
       note: transactions.note,
+      item: transactions.item,
+      merchant: transactions.merchant,
+      billId: transactions.billId,
     })
     .from(transactions)
-    .where(between(transactions.date, shiftDays(lo, -3), shiftDays(hi, 3)))
+    // Reaching back far enough for an entry typed on the day a card was used, which the bank posted up to a week later.
+    .where(between(transactions.date, shiftDays(lo, -(CARD_POSTING_DAYS + CARD_DAYS)), shiftDays(hi, TRANSFER_DAYS)))
     .all();
 
   const rules: SavedRule[] = db.select().from(importRules).all();
@@ -199,8 +204,9 @@ export async function buildPreview(db: DB, input: PreviewInput): Promise<Preview
   // A wallet history names YOU as the sender of a top-up, never the bank it left. A rule can only repeat one earlier
   // answer, so ask: with the wrong bank, both bank balances are off, and the right bank's statement adds it again.
   if (walletHistory) {
-    for (const { proposal: p } of classified) {
-      if (p.kind !== "transfer" || p.source !== "rule") continue;
+    // (`asNew` too: what the line becomes if you say it is not the entry it was matched to.)
+    for (const p of classified.flatMap((r) => [r.proposal, r.proposal.asNew])) {
+      if (!p || p.kind !== "transfer" || p.source !== "rule") continue;
       p.confidence = "low";
       p.reason = "Check the other account: a wallet statement doesn't say which one it was";
     }
@@ -210,7 +216,7 @@ export async function buildPreview(db: DB, input: PreviewInput): Promise<Preview
   // money that went to (or came from) an account this app doesn't know about.
   const oneSided: PreviewOk["oneSided"] = [];
   const thisStatement = new Set(classified.map((r) => r.key));
-  const matched = new Set(classified.map((r) => r.proposal.matchedId).filter((id): id is number => id !== undefined));
+  const matched = new Set(classified.flatMap((r) => (r.proposal.match ? [r.proposal.match.entryId] : [])));
   for (const e of existing) {
     if (e.type !== "transfer" || e.importKey === null || e.date < lo || e.date > hi) continue;
     if (e.accountId !== account.id && e.toAccountId !== account.id) continue;
@@ -239,6 +245,36 @@ export async function buildPreview(db: DB, input: PreviewInput): Promise<Preview
   const holds = classified.filter((r) => r.proposal.source === "hold").length;
   const entries = countEntriesBefore(db, account.id, lo);
 
+  // The books beside the statement: the entries its lines stand for, and this account's entries in its dates that no line does.
+  const mine = existing.filter((e) => e.accountId === account.id || e.toAccountId === account.id);
+  const effect = (e: ExistingTx) => (e.type === "income" ? e.amount : e.type === "expense" ? -e.amount : e.toAccountId === account.id ? e.amount : -e.amount);
+  const accountName = new Map(db.select({ id: accounts.id, name: accounts.name }).from(accounts).all().map((a) => [a.id, a.name]));
+  const entryLabel = (e: ExistingTx) => {
+    const named = e.item?.trim() || e.merchant?.trim();
+    if (e.type === "transfer") {
+      const other = accountName.get(e.toAccountId === account.id ? e.accountId : (e.toAccountId ?? 0)) ?? "another account";
+      return `Transfer ${e.toAccountId === account.id ? "from" : "to"} ${other}${named ? `: ${named}` : ""}`;
+    }
+    return named || e.note?.replace(/\s+/g, " ").trim().slice(0, 60) || (e.type === "income" ? "Income" : "Spending");
+  };
+  const bookEntries: BookEntry[] = mine
+    .filter((e) => matched.has(e.id) || (e.date >= lo && e.date <= hi))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id))
+    .map((e) => ({ id: e.id, date: e.date, amount: effect(e), label: entryLabel(e), typed: e.importKey === null, inRange: e.date >= lo && e.date <= hi }));
+
+  // Where the books would stand on the statement's last day, before anything is imported. A line's entry dated after that
+  // day (typed late) still counts: the bank's figure already includes the line it stands for.
+  const lastLine = rows[rows.length - 1];
+  const bank = closingBalance ?? check?.total?.closing ?? lastLine.balance;
+  const tally: PreviewOk["tally"] =
+    bank === null
+      ? null
+      : {
+          date: hi,
+          bank,
+          books: booksBalanceBefore(db, account.id, shiftDays(hi, 1)) + bookEntries.reduce((sum, e) => sum + (matched.has(e.id) && e.date > hi ? e.amount : 0), 0),
+        };
+
   // Does this statement pick up where the books for THIS account leave off? When the account already has history, the
   // bank's balance before the first line should equal what the books say it held. If not, either the statement was
   // uploaded for the wrong account (then another account's books often match it exactly) or entries are missing.
@@ -246,7 +282,9 @@ export async function buildPreview(db: DB, input: PreviewInput): Promise<Preview
   // (The opening balance can be trusted when the statement states it, when it is the bank's own balance before a start
   // date, or when the first line's direction was read rather than guessed, as with a print-out's Money In/Out columns.)
   if (openingBalance !== null && entries > 0 && (check?.openingVerified || leftOut > 0 || check?.firstRowGuessed === false)) {
-    const books = booksBalanceBefore(db, account.id, lo);
+    // An entry dated before the statement that one of its lines stands for (typed the day the card was used) belongs to
+    // the statement, not to what the account held before it.
+    const books = booksBalanceBefore(db, account.id, lo) - bookEntries.reduce((sum, e) => sum + (matched.has(e.id) && e.date < lo ? e.amount : 0), 0);
     if (books !== openingBalance) {
       const twin = db
         .select({ id: accounts.id, name: accounts.name, type: accounts.type, openingBalance: accounts.openingBalance })
@@ -273,12 +311,15 @@ export async function buildPreview(db: DB, input: PreviewInput): Promise<Preview
     leftOut,
     oneSided,
     accountCheck,
+    books: bookEntries,
+    tally,
     stats: {
       total: classified.length,
       fresh: classified.length - duplicates - holds,
       duplicates,
       holds,
-      needsReview: classified.filter((r) => r.proposal.kind !== "skip" && r.proposal.confidence === "low").length,
+      // (A skipped line is only ever unsure when it may be part of a sum.)
+      needsReview: classified.filter((r) => r.proposal.confidence === "low").length,
     },
     account: { id: account.id, name: account.name, existingEntries: entries, openingBalance: account.openingBalance },
     csv,

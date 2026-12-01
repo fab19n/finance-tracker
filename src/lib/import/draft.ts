@@ -6,10 +6,12 @@
  */
 export const DRAFT_PREFIX = "money-tracker:import-draft:";
 export const DRAFT_LAST_KEY = "money-tracker:import-draft-last";
-const VERSION = 1;
+// 2: lines carry how they were matched to the books, and the preview the entries and the balance figures. A review saved
+// before that is not resumed: it holds the old pairings.
+const VERSION = 2;
 
 export type Draft = {
-  v: 1;
+  v: 2;
   fp: string;
   savedAt: string;
   fileName: string | null;

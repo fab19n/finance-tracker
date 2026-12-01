@@ -3,6 +3,19 @@ import type { BalanceCheck, CsvLayout } from "./types";
 
 /** What the server sends the review screen. Plain data only (it crosses the server/client boundary). */
 
+/** An entry already in the books, as the review screen shows it beside the statement. */
+export type BookEntry = {
+  id: number;
+  date: string;
+  /** Signed sen as it moves THIS account: negative = money out. */
+  amount: number;
+  label: string;
+  /** Typed by you, not brought in from a bank statement. */
+  typed: boolean;
+  /** Dated within the statement's own days. */
+  inRange: boolean;
+};
+
 export type PreviewOk = {
   ok: true;
   mode: "pdf" | "csv" | "text";
@@ -29,6 +42,13 @@ export type PreviewOk = {
    * means the statement was most likely uploaded for the wrong account.
    */
   accountCheck: { date: string; statement: number; books: number; looksLike: { id: number; name: string } | null } | null;
+  /** This account's entries that a line stands for, plus all its others dated within the statement; oldest first. */
+  books: BookEntry[];
+  /**
+   * The bank's balance on the statement's last day (`bank`) and what the books held then before this import (`books`).
+   * Null when the statement gives no balance to compare with.
+   */
+  tally: { date: string; bank: number; books: number } | null;
   /** `holds` = card pre-authorisations and their refunds, and transfers the bank reversed: they cancel out and are skipped. */
   stats: { total: number; fresh: number; duplicates: number; holds: number; needsReview: number };
   /**

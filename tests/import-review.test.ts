@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { clearDraft, DRAFT_LAST_KEY, DRAFT_PREFIX, fingerprint, lastDraft, loadDraft, parseDraft, saveDraft, type Draft, type DraftStore } from "@/lib/import/draft";
-import { confirmEdited, needsLook, rowIncomplete, skippedDrift, watchAfterEdit, type ReviewRow } from "@/lib/import/review";
+import { confirmEdited, needsLook, rowIncomplete, watchAfterEdit, type ReviewRow } from "@/lib/import/review";
 
 const row = (o: Partial<ReviewRow & { edited: boolean }> = {}): ReviewRow & { edited: boolean } => ({
   index: 0, kind: "expense", categoryId: 3, transferAccountId: null, proposal: { confidence: "low" }, confirmed: false, watch: false, edited: false, ...o,
@@ -33,6 +33,14 @@ describe("needs a look", () => {
     expect(needsLook(row({ confirmed: true, categoryId: null }), none)).toBe(true);
     expect(rowIncomplete(row({ kind: "transfer", categoryId: null }))).toBe(true);
   });
+  it("a skipped line asks for a look only while it may be part of a sum you typed", () => {
+    const part = row({ kind: "skip", categoryId: null, proposal: { confidence: "low", match: { kind: "adds-up" } } });
+    expect(needsLook(part, none)).toBe(true);
+    expect(needsLook({ ...part, confirmed: true }, none)).toBe(false);
+    for (const kind of ["imported", "same-day", "days-apart"]) {
+      expect(needsLook({ ...part, proposal: { confidence: "high", match: { kind } } }, none)).toBe(false);
+    }
+  });
   it("a guessed direction is flagged until confirmed", () => {
     const g = row({ signedBy: "guess", proposal: { confidence: "high" } });
     expect(needsLook(g, none)).toBe(true);
@@ -49,7 +57,7 @@ function memory(): DraftStore & { data: Map<string, string> } {
   return { data, getItem: (k) => data.get(k) ?? null, setItem: (k, v) => void data.set(k, v), removeItem: (k) => void data.delete(k) };
 }
 const draft = (fp: string): Draft => ({
-  v: 1, fp, savedAt: "2026-11-24T10:00:00.000Z", fileName: "may.pdf", accountId: 2, startDate: "", setOpening: true, filter: "attention",
+  v: 2, fp, savedAt: "2026-11-24T10:00:00.000Z", fileName: "may.pdf", accountId: 2, startDate: "", setOpening: true, filter: "attention",
   preview: { ok: true }, rows: [{ key: "r1", amount: -100, index: 0, kind: "expense", item: "Lunch" }],
 });
 
@@ -75,6 +83,8 @@ describe("review draft", () => {
   it("ignores damaged, old or empty drafts and survives a full or blocked store", () => {
     expect(parseDraft("{not json", "a")).toBeNull();
     expect(parseDraft(JSON.stringify({ ...draft("a"), v: 0 }), "a")).toBeNull();
+    // saved before lines knew which entry they stood for
+    expect(parseDraft(JSON.stringify({ ...draft("a"), v: 1 }), "a")).toBeNull();
     expect(parseDraft(JSON.stringify({ ...draft("a"), rows: [] }), "a")).toBeNull();
     expect(parseDraft(JSON.stringify({ ...draft("a"), rows: [{ key: 1 }] }), "a")).toBeNull();
     expect(parseDraft(null, "a")).toBeNull();
@@ -88,19 +98,5 @@ describe("review draft", () => {
     expect(() => clearDraft(full, "a")).not.toThrow();
     expect(DRAFT_PREFIX).toContain("money-tracker:");
     expect(DRAFT_LAST_KEY).toContain("money-tracker:");
-  });
-});
-
-describe("skippedDrift", () => {
-  const row = (kind: string, amount: number, source = "default") => ({ kind, amount, proposal: { source } });
-  it("is null when only duplicates, cancelled holds or nothing are left out", () => {
-    expect(skippedDrift([row("expense", -500), row("skip", -900, "duplicate")])).toBeNull();
-    expect(skippedDrift([row("skip", -1000, "hold"), row("skip", 1000, "hold")])).toBeNull();
-  });
-  it("says how far the account ends from the bank's closing balance", () => {
-    // A RM 12.00 spend left out: the books end RM 12.00 above the bank.
-    expect(skippedDrift([row("skip", -1200)])).toEqual({ count: 1, sen: 1200 });
-    // Money in left out: the books end below it.
-    expect(skippedDrift([row("skip", 5000), row("expense", -100)])).toEqual({ count: 1, sen: -5000 });
   });
 });

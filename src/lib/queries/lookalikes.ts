@@ -2,17 +2,18 @@ import { and, eq, gte, inArray, isNotNull, lte, or } from "drizzle-orm";
 import type { DB } from "@/db/open";
 import { accounts, transactions } from "@/db/schema";
 import { daysBetween, fromISO, shiftDays } from "@/lib/dates";
+import { CARD_DAYS, CARD_POSTING_DAYS, cardDate, TRANSFER_DAYS, TYPED_DAYS } from "@/lib/import/match";
 
 /**
  * The importer's duplicate check, turned around. The importer skips a statement line you already typed in; this finds the
  * statement line you are ABOUT to type in, so the Add form can ask "already in your books?" before it is counted twice.
  *
  * Only entries that came from a bank import count: a hand-typed one is your own decision. The slack is the importer's
- * (classify.ts): a day or two between the date you remember and the bank's posting date, and three for a transfer,
- * whose two sides post on different days. Change them together.
+ * (import/match.ts): a day or two between the date you remember and the bank's posting date, three for a transfer, whose
+ * two sides post on different days, and the day a card was used when the bank printed it. Change them together.
  */
-export const LOOKALIKE_DAYS = 2;
-export const LOOKALIKE_TRANSFER_DAYS = 3;
+export const LOOKALIKE_DAYS = TYPED_DAYS;
+export const LOOKALIKE_TRANSFER_DAYS = TRANSFER_DAYS;
 const MAX_SHOWN = 3;
 
 type TxType = "income" | "expense" | "transfer";
@@ -87,15 +88,21 @@ export function findLookalikes(db: DB, q: LookalikeQuery): Lookalike[] {
         isNotNull(transactions.importKey),
         eq(transactions.amount, q.amount),
         gte(transactions.date, shiftDays(q.date, -LOOKALIKE_TRANSFER_DAYS)),
-        lte(transactions.date, shiftDays(q.date, LOOKALIKE_TRANSFER_DAYS)),
+        // A card payment is dated when the bank posted it, up to a week after the day you remember using the card.
+        lte(transactions.date, shiftDays(q.date, CARD_POSTING_DAYS + CARD_DAYS)),
         or(inArray(transactions.accountId, ends), inArray(transactions.toAccountId, ends)),
       ),
     )
     .all();
 
   const near = candidates
-    .map((e) => ({ e, gap: Math.abs(daysBetween(e.date, q.date)) }))
-    .filter(({ e, gap }) => gap <= (e.type === "transfer" ? LOOKALIKE_TRANSFER_DAYS : LOOKALIKE_DAYS) && recordsSameMovement(q, e))
+    .flatMap((e) => {
+      const posted = Math.abs(daysBetween(e.date, q.date));
+      const used = e.note ? cardDate(e.note, e.date) : null;
+      const card = used === null ? Infinity : Math.abs(daysBetween(used, q.date));
+      const fits = posted <= (e.type === "transfer" ? LOOKALIKE_TRANSFER_DAYS : LOOKALIKE_DAYS) || card <= CARD_DAYS;
+      return fits && recordsSameMovement(q, e) ? [{ e, gap: Math.min(posted, card) }] : [];
+    })
     .sort((a, b) => a.gap - b.gap || b.e.id - a.e.id)
     .slice(0, MAX_SHOWN);
   if (near.length === 0) return [];

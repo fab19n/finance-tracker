@@ -3,7 +3,7 @@ import { clearAllDrafts, DRAFT_LAST_KEY, DRAFT_MAX_AGE_MS, DRAFT_PREFIX, parseDr
 import { SETUP_SKIP_MS, skipStillActive } from "@/lib/setup";
 
 const draft = (savedAt: string) =>
-  JSON.stringify({ v: 1, fp: "abc", savedAt, fileName: null, accountId: 1, startDate: "", setOpening: false, filter: "all", preview: {}, rows: [{ key: "k", amount: 1, index: 0, kind: "expense" }] });
+  JSON.stringify({ v: 2, fp: "abc", savedAt, fileName: null, accountId: 1, startDate: "", setOpening: false, filter: "all", preview: {}, rows: [{ key: "k", amount: 1, index: 0, kind: "expense" }] });
 
 describe("an import review does not live for ever", () => {
   const now = Date.parse("2026-11-24T00:00:00Z");

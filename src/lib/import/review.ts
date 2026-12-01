@@ -11,7 +11,7 @@ export type ReviewRow = {
   categoryId: number | null;
   transferAccountId: number | null;
   signedBy?: string;
-  proposal: { confidence: string };
+  proposal: { confidence: string; match?: { kind: string } };
   /** You said "Looks right" (or left the tab after editing it). */
   confirmed: boolean;
   /** It was flagged when you first changed it, so it stays flagged until confirmed. */
@@ -26,7 +26,8 @@ export function rowIncomplete(r: Pick<ReviewRow, "kind" | "categoryId" | "transf
 }
 
 export function needsLook(r: ReviewRow, mismatch: ReadonlySet<number>): boolean {
-  if (r.kind === "skip") return false;
+  // A skipped line asks for a look only while it may be part of a sum you typed (match.ts) and you haven't said.
+  if (r.kind === "skip") return !r.confirmed && r.proposal.match?.kind === "adds-up";
   if (mismatch.has(r.index) || rowIncomplete(r)) return true;
   return !r.confirmed && (r.proposal.confidence === "low" || r.signedBy === "guess" || r.watch);
 }
@@ -41,13 +42,3 @@ export function confirmEdited<T extends ReviewRow & { edited: boolean }>(rows: T
   return rows.map((r) => (r.edited && !r.confirmed && !rowIncomplete(r) ? { ...r, confirmed: true } : r));
 }
 
-/**
- * What your decisions do to the balance. The balance check covers how the statement was READ; if you skip a line that is not
- * already in your books (and not half of a hold that cancels out), the account will not end where the bank says it does.
- * `sen` is how far the account ends from the statement's closing balance (positive = above it); null when nothing is left out.
- */
-export function skippedDrift(rows: readonly { kind: string; amount: number; proposal: { source: string } }[]): { count: number; sen: number } | null {
-  const left = rows.filter((r) => r.kind === "skip" && r.proposal.source !== "duplicate");
-  const net = left.reduce((sum, r) => sum + r.amount, 0);
-  return net === 0 ? null : { count: left.length, sen: -net };
-}

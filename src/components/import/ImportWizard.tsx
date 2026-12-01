@@ -8,14 +8,16 @@ import { ConfirmSubmit } from "@/components/ConfirmSubmit";
 import { Toggle } from "@/components/Toggle";
 import { BACK_TO_MORE, PageHeader } from "@/components/PageHeader";
 import type { CommitResult, PreviewOk, PreviewResult } from "@/lib/import/api-types";
-import type { ClassifiedRow, ProposalKind } from "@/lib/import/classify";
+import type { ClassifiedRow, Proposal, ProposalKind } from "@/lib/import/classify";
+import { booksAfter, canUnpair, confirmPair, leftoverEntries, pairAgain, pairsOf, unpair } from "@/lib/import/compare";
 import { dayLabel } from "@/lib/dates";
 import { clearDraft, fingerprint, lastDraft, loadDraft, saveDraft, type Draft } from "@/lib/import/draft";
 import { IMPORT_TOO_LARGE, MAX_IMPORT_BYTES } from "@/lib/import/limits";
 import { groupByPayee, payeeKey, takesPayeeDecision, type PayeeGroup } from "@/lib/import/payees";
 import { breakDetails, chainMismatches, describeBreak, describeFix, repairCandidates, type ChainRow, type Fix } from "@/lib/import/repair";
-import { confirmEdited, needsLook as rowNeedsLook, rowIncomplete, skippedDrift, watchAfterEdit } from "@/lib/import/review";
+import { confirmEdited, needsLook as rowNeedsLook, rowIncomplete, watchAfterEdit } from "@/lib/import/review";
 import { formatRM } from "@/lib/money";
+import { BooksView } from "./BooksView";
 import { ColumnMapper } from "./ColumnMapper";
 import { UndoImport } from "./UndoImport";
 
@@ -41,6 +43,8 @@ type EditRow = ClassifiedRow & {
   watch: boolean;
   /** A repair of a balance break was applied to this line (what it was before, so it can be undone). `for` = the break an added balancing line covers. */
   fix?: AppliedFix | null;
+  /** You said this line is NOT the entry it was matched to: the match as it was, so you can change your mind. */
+  paired?: Proposal | null;
 };
 
 type AppliedFix = {
@@ -50,8 +54,13 @@ type AppliedFix = {
 };
 
 type Filter = "attention" | "new" | "all" | "skipped";
-type View = "line" | "payee";
+type View = "books" | "line" | "payee";
 const PAGE = 60;
+
+/** Open side by side when there is something to compare: a pair that isn't plainly the same, or an entry with no line. */
+function startView(rows: EditRow[], books: PreviewOk["books"]): View {
+  return rows.some((r) => r.proposal.match?.kind === "adds-up" || r.proposal.match?.kind === "days-apart") || leftoverEntries(books, rows).length > 0 ? "books" : "line";
+}
 
 const KIND_LABEL: Record<ProposalKind, string> = { expense: "Spending", income: "Income", transfer: "Transfer", skip: "Skip" };
 
@@ -119,7 +128,7 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
   const [rows, setRows] = useState<EditRow[]>([]);
   const [filter, setFilter] = useState<Filter>("attention");
   const [shown, setShown] = useState(PAGE);
-  // By line (every line its own decision) or by payee (one decision for all of a payee's lines).
+  // Side by side (the statement against your books), by line (every line its own decision) or by payee (one for all of a payee's lines).
   const [view, setView] = useState<View>("line");
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   // A line is compact (name, category, amount) until it is tapped; one that needs a look opens by itself. `true`/`false` here is the person's own choice.
@@ -186,7 +195,7 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
       return;
     }
     latestDraft.current = {
-      v: 1,
+      v: 2,
       fp,
       savedAt: new Date().toISOString(),
       fileName: file?.name ?? null,
@@ -217,6 +226,7 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
     const saved = d.rows as unknown as EditRow[];
     setPreview({ ...(d.preview as unknown as PreviewOk), rows: saved });
     setRows(saved.map((r) => ({ ...r, confirmed: r.confirmed ?? false, watch: r.watch ?? false })));
+    setView(startView(saved, (d.preview as unknown as PreviewOk).books));
     setAccountId(d.accountId);
     setStartDate(d.startDate);
     setSetOpening(d.setOpening);
@@ -294,6 +304,8 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
       const flagged = new Set(res.check.mismatches);
       setPreview(res);
       setRows(edits);
+      // A balance break is shown on its line, so it opens by line.
+      setView(res.check.mismatches.length > 0 ? "line" : startView(edits, res.books));
       setFilter(edits.some((r) => rowNeedsLook(r, flagged)) || res.check.mismatches.length > 0 ? "attention" : "all");
       setShown(PAGE);
       setManual({});
@@ -337,21 +349,32 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
   }, [preview, chain, rows, liveMismatches, mismatch]);
 
   function patch(key: string, change: Partial<EditRow>) {
-    setRows((all) => {
-      const target = all.find((r) => r.key === key);
+    setRows((current) => {
+      let all = current;
+      let target = all.find((r) => r.key === key);
       if (!target) return all;
-      const merged: EditRow = { ...target, ...change, edited: true, confirmed: false, remember: change.remember ?? true };
+      let next = change;
+      // Switching on a line that stands for an entry says it is NOT that entry (nor are the other lines of that sum).
+      if (change.kind && change.kind !== "skip" && canUnpair(target.proposal)) {
+        all = unpair(all, target.proposal.match!.entryId);
+        target = all.find((r) => r.key === key)!;
+        // Choosing what was suggested keeps the suggested category.
+        if (change.kind === target.proposal.kind) next = { kind: change.kind };
+      }
+      const merged: EditRow = { ...target, ...next, edited: true, confirmed: false, remember: next.remember ?? true };
       // Changing a line keeps it open, even if the change settles what was wrong with it.
       setManual((m) => ({ ...m, [key]: true }));
-      if (change.kind === "transfer") merged.billId = null;
-      if (change.kind && change.kind !== "income") merged.shareId = null; // a share payment is money in, nothing else
+      if (next.kind === "transfer") merged.billId = null;
+      if (next.kind && next.kind !== "income") merged.shareId = null; // a share payment is money in, nothing else
       // Carry the decision to the other untouched lines from the same payee going the same way, so one
-      // correction fixes them all ("Starbucks" -> Eating Out, everywhere).
-      const carried = Object.fromEntries((["kind", "categoryId", "transferAccountId", "item"] as const).filter((k) => k in change).map((k) => [k, merged[k]])) as Partial<EditRow>;
+      // correction fixes them all ("Starbucks" -> Eating Out, everywhere). Never a Skip: "this one is in my books
+      // already" is about ONE line, and carrying it would leave real payments out without a word.
+      const shared = next.kind === "skip" ? [] : (["kind", "categoryId", "transferAccountId", "item"] as const).filter((k) => k in next);
+      const carried = Object.fromEntries(shared.map((k) => [k, merged[k]])) as Partial<EditRow>;
       merged.watch = watchAfterEdit(target, merged, mismatch);
       return all.map((r) => {
         if (r.key === key) return merged;
-        const alike = r.group === target.group && !r.edited && !r.fix && r.proposal.source !== "duplicate" && r.kind !== "skip" && r.amount < 0 === target.amount < 0;
+        const alike = shared.length > 0 && r.group === merged.group && !r.edited && !r.fix && r.proposal.source !== "duplicate" && r.kind !== "skip" && r.amount < 0 === merged.amount < 0;
         if (!alike) return r;
         const next = { ...r, ...carried };
         return { ...next, watch: watchAfterEdit(r, next, mismatch) };
@@ -454,7 +477,15 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
   const lookCount = rows.filter(needsLook).length;
   const visible = rows.filter((r) => (filter === "all" ? true : filter === "skipped" ? r.kind === "skip" : filter === "new" ? r.kind !== "skip" : needsLook(r)));
   const toImport = rows.filter((r) => r.kind !== "skip");
-  const drift = skippedDrift(rows);
+
+  // Where these choices leave the account, against the bank's own balance on the statement's last day.
+  const tally = preview?.tally ?? null;
+  const openingChange = preview && setOpening && preview.openingBalance !== null && preview.account.existingEntries === 0 ? preview.openingBalance - preview.account.openingBalance : 0;
+  const after = tally ? booksAfter(tally, rows, openingChange) : null;
+  const apart = tally && after !== null ? after - tally.bank : null;
+
+  const same = (entryId: number) => setRows((all) => confirmPair(all, entryId));
+  const notSame = (entryId: number) => setRows((all) => unpair(all, entryId));
 
   /** Leaving "Needs a look" counts the lines you changed as looked at. */
   function chooseFilter(f: Filter) {
@@ -601,9 +632,18 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
                 <span className="num font-black">{formatRM(closing)}</span>
               </div>
             )}
+            {apart !== null && !undone && (
+              <div className="flex min-h-12 items-center justify-between gap-3 text-[13px] font-bold">
+                <span>Your books against the bank, {dayLabel(tally!.date)}</span>
+                <span className={`pill ${apart === 0 ? "tag-good" : "tag-warn"}`}>
+                  {apart === 0 ? <Check size={12} strokeWidth={3} aria-hidden /> : <AlertTriangle size={12} aria-hidden />}
+                  {apart === 0 ? "Ties" : `${formatRM(Math.abs(apart))} ${apart > 0 ? "above" : "below"}`}
+                </span>
+              </div>
+            )}
             {matches !== null && (
               <div className="flex min-h-12 items-center justify-between gap-3 text-[13px] font-bold">
-                <span>Matches the bank</span>
+                <span>Statement lines add up</span>
                 <span className={`pill ${matches ? "tag-good" : "tag-warn"}`}>
                   {matches ? <Check size={12} strokeWidth={3} aria-hidden /> : <AlertTriangle size={12} aria-hidden />}
                   {matches ? "Yes" : "No, you chose to import anyway"}
@@ -784,7 +824,7 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
               Bring in past months in minutes instead of typing them. I&apos;ll sort what I recognise (bills, petrol, subscriptions, ATM withdrawals) and ask only about the rest.
             </p>
             <ol className="space-y-1.5 text-xs font-semibold leading-relaxed text-muted">
-              <li>1. Lines already in your books are skipped.</li>
+              <li>1. Lines already in your books are skipped. If several lines add up to one entry you typed, you&apos;re asked to check it.</li>
               <li>2. Card holds and reversed transfers cancel out.</li>
               <li>3. You review every new line before anything is saved.</li>
             </ol>
@@ -957,17 +997,19 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
                 </div>
               </>
             ) : (
-              <p className="sub !text-[11px]">These lines are already settled (recorded before, or cancelling out), so there is nothing to decide.</p>
+              <p className="sub !text-[11px]">
+                {g.rows.some(needsLook) ? "These may already be in your books. Open a line to say, or use Side by side." : "These lines are already settled (recorded before, or cancelling out), so there is nothing to decide."}
+              </p>
             )}
-            <ul className="rows">{g.rows.map(renderLine)}</ul>
+            <ul className="rows">{g.rows.map((r) => renderLine(r))}</ul>
           </div>
         )}
       </li>
     );
   };
 
-  /** One line of the review: compact until tapped; one that needs a look opens by itself. */
-  const renderLine = (r: EditRow) => {
+  /** One line of the review: compact until tapped; one that needs a look opens by itself. `extra` goes under it. */
+  const renderLine = (r: EditRow, extra?: ReactNode) => {
             const off = mismatch.has(r.index);
             const look = needsLook(r) || off || problems.has(r.key);
             const expanded = manual[r.key] ?? look;
@@ -1036,10 +1078,10 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
                       ) : (
                         <p className="col-span-3 self-center text-xs font-bold leading-snug text-muted md:col-span-3">
                           {r.proposal.reason}
-                          {r.proposal.source === "duplicate" && r.proposal.matchedId ? (
+                          {r.proposal.match ? (
                             <>
                               {" "}
-                              <Link href={`/transactions/${r.proposal.matchedId}`} target="_blank" rel="noopener" className="inline-flex min-h-11 items-center font-extrabold text-accent-strong underline">
+                              <Link href={`/transactions/${r.proposal.match.entryId}`} target="_blank" rel="noopener" className="inline-flex min-h-11 items-center font-extrabold text-accent-strong underline">
                                 See that entry (opens in a new tab)
                               </Link>
                             </>
@@ -1082,23 +1124,41 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
                     )}
 
                     {/* A flagged line stays here after you change it, until you say it is right (or leave the tab). Lines that don't add up are cleared by the tick below instead. */}
-                    {needsLook(r) && !off && !problems.has(r.key) && (
-                      <button
-                        type="button"
-                        className="btn mt-2 w-full md:w-auto"
-                        onClick={() => {
-                          setRows((all) => all.map((x) => (x.key === r.key ? { ...x, confirmed: true } : x)));
-                          setManual((m) => ({ ...m, [r.key]: false }));
-                        }}
-                      >
-                        <Check size={14} strokeWidth={3} aria-hidden /> Looks right
-                      </button>
-                    )}
+                    {needsLook(r) &&
+                      !off &&
+                      !problems.has(r.key) &&
+                      (r.kind === "skip" && r.proposal.match ? (
+                        // Part of a sum: the answer is for all of its lines at once.
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <button type="button" className="btn-primary" onClick={() => same(r.proposal.match!.entryId)}>
+                            <Check size={14} strokeWidth={3} aria-hidden /> Same payment
+                          </button>
+                          <button type="button" className="btn" onClick={() => notSame(r.proposal.match!.entryId)}>
+                            Not the same: import
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn mt-2 w-full md:w-auto"
+                          onClick={() => {
+                            setRows((all) => all.map((x) => (x.key === r.key ? { ...x, confirmed: true } : x)));
+                            setManual((m) => ({ ...m, [r.key]: false }));
+                          }}
+                        >
+                          <Check size={14} strokeWidth={3} aria-hidden /> Looks right
+                        </button>
+                      ))}
                   </div>
                 )}
+                {extra}
               </li>
             );
   };
+
+  const unsure = pairsOf(rows, preview.books).filter((p) => p.unsure).length;
+  // The part of any gap that was already there when the statement began (see the banner above).
+  const startGap = preview.accountCheck ? preview.accountCheck.books - preview.accountCheck.statement : 0;
 
   return page(
     2,
@@ -1308,18 +1368,6 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
           </div>
         )}
 
-        {preview.closingBalance !== null && (
-          <p className={drift ? `${BANNER.warn} !text-xs` : "sub !text-xs"} role={drift ? "status" : undefined}>
-            {drift && <AlertTriangle size={14} className="mt-px shrink-0" aria-hidden />}
-            <span>
-              The statement ends at <strong className="font-black">{formatRM(preview.closingBalance)}</strong>.{" "}
-              {drift
-                ? `You are leaving out ${drift.count} ${drift.count === 1 ? "line" : "lines"} that ${drift.count === 1 ? "isn't" : "aren't"} in your books yet, so ${preview.account.name} will end ${formatRM(Math.abs(drift.sen))} ${drift.sen > 0 ? "above" : "below"} that. Check the Skipped tab if that is not what you meant.`
-                : "Every line that is not already in your books is being imported."}
-            </span>
-          </p>
-        )}
-
         {preview.csv && (
           <div>
             <button type="button" className="inline-flex min-h-11 items-center text-xs font-extrabold text-accent-strong" aria-expanded={remap} onClick={() => setRemap((v) => !v)}>
@@ -1354,20 +1402,11 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
         {lookCount > 0 && <> · <strong className="font-black text-warn">{lookCount}</strong> need a look</>}
       </p>
 
-      {/* The counts are the filters: a tag per group, the chosen one carries a check and a ring (never colour alone). */}
-      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter lines">
-        {filters.map(({ f, label, tone }) => (
-          <button key={f} type="button" aria-pressed={filter === f} onClick={() => chooseFilter(f)} className={`pill min-h-11 px-3.5 text-xs ${tone} ${filter === f ? "ring-2 ring-accent-strong" : ""}`}>
-            {filter === f && <Check size={12} strokeWidth={3.2} aria-hidden />}
-            {label}
-          </button>
-        ))}
-      </div>
-
-      {/* Every line its own decision, or one decision for all of a payee's lines. */}
+      {/* The statement against your books, every line its own decision, or one decision for all of a payee's lines. */}
       <div className="seg" role="group" aria-label="Group the lines">
         {(
           [
+            ["books", "Side by side"],
             ["line", "By line"],
             ["payee", "By payee"],
           ] as const
@@ -1387,7 +1426,31 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
         ))}
       </div>
 
-      {visible.length === 0 ? (
+      {/* The counts are the filters: a tag per group, the chosen one carries a check and a ring (never colour alone). */}
+      {view !== "books" && (
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter lines">
+          {filters.map(({ f, label, tone }) => (
+            <button key={f} type="button" aria-pressed={filter === f} onClick={() => chooseFilter(f)} className={`pill min-h-11 px-3.5 text-xs ${tone} ${filter === f ? "ring-2 ring-accent-strong" : ""}`}>
+              {filter === f && <Check size={12} strokeWidth={3.2} aria-hidden />}
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {view === "books" ? (
+        <BooksView
+          rows={rows}
+          books={preview.books}
+          renderLine={renderLine}
+          onSame={same}
+          onNotSame={notSame}
+          onSkip={(key) => patch(key, { kind: "skip", categoryId: null })}
+          onRestore={(entryId) => setRows((all) => pairAgain(all, entryId))}
+          shown={shown}
+          onMore={() => setShown((n) => n + PAGE)}
+        />
+      ) : visible.length === 0 ? (
         <div className="card py-10 text-center">
           {filter === "attention" ? (
             <>
@@ -1400,9 +1463,9 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
         </div>
       ) : (
         // One card of compact lines (name, category, amount), or of payees when grouped. A line that needs a look opens by itself; any other opens on a tap.
-        <ul className="rows">{view === "payee" ? groups.slice(0, shown).map(renderGroup) : visible.slice(0, shown).map(renderLine)}</ul>
+        <ul className="rows">{view === "payee" ? groups.slice(0, shown).map(renderGroup) : visible.slice(0, shown).map((r) => renderLine(r))}</ul>
       )}
-      {listLength > shown && (
+      {view !== "books" && listLength > shown && (
         <button type="button" className="btn w-full" onClick={() => setShown((n) => n + PAGE)}>
           Show {Math.min(PAGE, listLength - shown)} more {view === "payee" ? "payees" : "lines"}
         </button>
@@ -1425,13 +1488,43 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
           </label>
         )}
         {twin && !ackAccount && <p className="sub !text-[11px]">Switch on &ldquo;Import to {preview.account.name} anyway&rdquo; above, or read it as {twin.name}.</p>}
+        {tally && apart !== null && (
+          <p role="status" className="flex items-start gap-1.5 text-xs font-bold leading-snug">
+            {apart === 0 ? <CheckCircle2 size={14} className="mt-px shrink-0 text-good" aria-hidden /> : <AlertTriangle size={14} className="mt-px shrink-0 text-warn" aria-hidden />}
+            <span className="min-w-0">
+              {apart === 0 ? (
+                <>
+                  <b className="font-black">Ties to the bank:</b> {preview.account.name} would show {formatRM(tally.bank)} on {dayLabel(tally.date)}.
+                </>
+              ) : (
+                <>
+                  <b className="font-black">
+                    {formatRM(Math.abs(apart))} {apart > 0 ? "above" : "below"} the bank
+                  </b>{" "}
+                  ({formatRM(tally.bank)} on {dayLabel(tally.date)}).
+                  {startGap !== 0 && ` ${formatRM(Math.abs(startGap))} ${startGap > 0 ? "above" : "below"} was there before this statement began.`}
+                </>
+              )}
+              {/* Equal amounts tie whether or not they are the same payment, so a tie says nothing about an unchecked pair. */}
+              {unsure > 0 && ` ${unsure} added-up ${unsure === 1 ? "pair" : "pairs"} still to check.`}
+            </span>
+          </p>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <div className="min-w-0 flex-1 basis-40">
+          {/* On a phone the balance line above and the button's own count say it all, and the bar must not eat the screen. */}
+          <div className={`min-w-0 flex-1 basis-40 ${tally && problems.size === 0 ? "hidden md:block" : ""}`}>
             <p className="text-[13px] font-black">
               {toImport.length} {toImport.length === 1 ? "line" : "lines"} to import
             </p>
             {problems.size > 0 ? (
-              <button type="button" className="mt-0.5 flex min-h-11 items-start gap-1 text-left text-[11px] font-bold leading-snug text-warn underline" onClick={() => chooseFilter("attention")}>
+              <button
+                type="button"
+                className="mt-0.5 flex min-h-11 items-start gap-1 text-left text-[11px] font-bold leading-snug text-warn underline"
+                onClick={() => {
+                  setView("line");
+                  chooseFilter("attention");
+                }}
+              >
                 <AlertTriangle size={12} className="mt-px shrink-0" aria-hidden />
                 <span>
                   {problems.size} line{problems.size === 1 ? " needs" : "s need"} a category or account before you can import. Show {problems.size === 1 ? "it" : "them"}.
@@ -1441,7 +1534,7 @@ export function ImportWizard({ accounts, categories, bills, shares }: { accounts
               <p className="sub !text-[11px]">Every line is sorted</p>
             )}
           </div>
-          <button className="btn-primary shrink-0" onClick={save} disabled={pending || problems.size > 0 || toImport.length === 0 || (check.mismatches.length > 0 && !ack) || (!!twin && !ackAccount)}>
+          <button className={`btn-primary shrink-0 ${tally && problems.size === 0 ? "w-full md:w-auto" : ""}`} onClick={save} disabled={pending || problems.size > 0 || toImport.length === 0 || (check.mismatches.length > 0 && !ack) || (!!twin && !ackAccount)}>
             {pending && <Loader2 size={16} strokeWidth={3} className="animate-spin motion-reduce:animate-none" />} Import {toImport.length} {toImport.length === 1 ? "entry" : "entries"}
             {!pending && <ArrowRight size={16} strokeWidth={2.5} aria-hidden />}
           </button>

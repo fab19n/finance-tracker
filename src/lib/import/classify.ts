@@ -1,14 +1,18 @@
 import { descriptionMatchesBill, normalizeName, type BillDef } from "@/lib/plan/bills";
 import { dayLabel } from "@/lib/dates";
+import { formatRM } from "@/lib/money";
 import { pickShare, type ShareDef } from "@/lib/plan/shares";
 import { stripBoilerplate } from "./boilerplate";
 import { BUILTIN_RULES } from "./builtin-rules";
 import { findCardHolds } from "./holds";
+import { matchRows, type ExistingTx, type Match } from "./match";
 import type { StatementRow } from "./types";
+
+export type { ExistingTx, Match } from "./match";
 
 /**
  * Decide what each statement line IS, so you review instead of typing. In priority order:
- *   1. already recorded here  -> skip (re-imports and overlapping statements are safe)
+ *   1. already recorded here  -> skip (re-imports and overlapping statements are safe; see match.ts)
  *      a card hold released   -> skip (a pre-authorisation and its refund cancel out)
  *   2. a rule you taught it   -> your decision wins
  *   3. a recurring bill       -> linked to the bill
@@ -33,8 +37,10 @@ export type Proposal = {
   confidence: "high" | "low";
   /** One line of "why", shown on the review screen. */
   reason: string;
-  /** For a duplicate matched to an entry that was already recorded (not by exact fingerprint): that entry's id. */
-  matchedId?: number;
+  /** For a line skipped as already recorded: the entry it stands for, and how sure that is. */
+  match?: Match;
+  /** ...and what the line would be if that is wrong and it is imported after all. */
+  asNew?: Proposal;
 };
 
 export type ClassifiedRow = StatementRow & {
@@ -43,18 +49,6 @@ export type ClassifiedRow = StatementRow & {
   /** Rows sharing a group are the same payee; changing one can change them all. */
   group: string;
   proposal: Proposal;
-};
-
-export type ExistingTx = {
-  id: number;
-  date: string;
-  amount: number; // positive
-  type: "income" | "expense" | "transfer";
-  accountId: number;
-  toAccountId: number | null;
-  importKey: string | null;
-  /** What it was recorded from, for showing it back to you. */
-  note?: string | null;
 };
 
 export type SavedRule = {
@@ -132,66 +126,21 @@ export function rowKeys(rows: StatementRow[], accountId: number): string[] {
   });
 }
 
-const dayDiff = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b)) / 86_400_000;
-
 export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): ClassifiedRow[] {
   const keys = rowKeys(rows, ctx.accountId);
-  const knownKeys = new Set(ctx.existing.map((e) => e.importKey).filter((k): k is string => !!k));
-  const consumed = new Set<number>(); // an existing entry can absorb only one statement line
   const catByName = new Map(ctx.categories.map((c) => [c.name, c]));
   const cashAccount = ctx.accounts.find((a) => a.type === "cash");
   const rules = [...ctx.rules].sort((a, b) => b.pattern.length - a.pattern.length);
   const holds = findCardHolds(rows);
+  const blank = (row: StatementRow) => ({ categoryId: null, item: cleanItem(row.description), billId: null, shareId: null, transferAccountId: null });
 
-  return rows.map((row, i): ClassifiedRow => {
-    const key = keys[i];
+  /** What a line is when it is NOT in the books yet (steps 2 to 6). */
+  const propose = (row: StatementRow): Proposal => {
     const out = row.amount < 0;
     const abs = Math.abs(row.amount);
     const norm = normalizeName(row.description);
-    // A line with no identifiable payee gets a group of its own, so correcting it never touches another line.
-    const group = rulePattern(row.description) || `line-${row.index}`;
     const item = cleanItem(row.description);
-    const make = (p: Partial<Proposal> & Pick<Proposal, "kind" | "source" | "confidence" | "reason">): ClassifiedRow => ({
-      ...row,
-      key,
-      group,
-      proposal: { categoryId: null, item, billId: null, shareId: null, transferAccountId: null, ...p },
-    });
-
-    // 1. Already here?
-    if (knownKeys.has(key)) return make({ kind: "skip", source: "duplicate", confidence: "high", reason: "Already imported from this statement" });
-    const hold = holds.get(row.index);
-    if (hold) return make({ kind: "skip", source: "hold", confidence: "high", reason: hold });
-    // Looks like a transfer if it says so, or if a rule you taught it knows this name is a transfer (so a layout that
-    // drops the bank's wording, leaving just "JANE A/L DOE", is still recognised).
-    const transferLike = rules.some((r) => r.kind === "transfer" && norm.includes(normalizeName(r.pattern))) || (!QR_PAYMENT.test(norm) && TRANSFER_WORDS.test(norm));
-    const near = ctx.existing
-      .filter((e) => !consumed.has(e.id) && e.amount === abs)
-      .map((e) => {
-        const mine = out ? e.accountId === ctx.accountId : e.type !== "transfer" ? e.accountId === ctx.accountId : e.toAccountId === ctx.accountId;
-        const matchesSign = out ? (e.type === "expense" || e.type === "transfer") : (e.type === "income" || e.type === "transfer");
-        // An entry typed in by hand can be a day or two off. One imported from a statement carries the bank's own
-        // posting date, so it is the same line only on the same day: tomorrow's RM 8 lunch is not today's.
-        const imported = e.importKey !== null;
-        // A transfer imported from the OTHER account's statement is mirrored here, but only a transfer-looking line is
-        // its other half (a RM 50 QR payment is not, even when the amounts and dates happen to agree).
-        if (imported && e.type === "transfer" && !transferLike) return null;
-        const window = e.type === "transfer" ? 3 : imported ? 0 : 2;
-        const gap = dayDiff(e.date, row.date);
-        return mine && matchesSign && gap <= window ? { e, gap } : null;
-      })
-      .filter((x): x is { e: ExistingTx; gap: number } => x !== null)
-      .sort((a, b) => a.gap - b.gap)[0];
-    if (near) {
-      consumed.add(near.e.id);
-      return make({
-        kind: "skip",
-        source: "duplicate",
-        confidence: "high",
-        reason: `Looks like the ${near.e.type} you already recorded on ${dayLabel(near.e.date)}`,
-        matchedId: near.e.id,
-      });
-    }
+    const make = (p: Partial<Proposal> & Pick<Proposal, "kind" | "source" | "confidence" | "reason">): Proposal => ({ ...blank(row), ...p });
 
     // 2. A rule you taught it.
     // A transfer rule names the OTHER account. Learned from the main account's statement ("-> Savings"), it
@@ -348,5 +297,53 @@ export function classifyRows(rows: StatementRow[], ctx: ClassifyContext): Classi
       confidence: "low",
       reason: "Not recognised - pick a category (it will be remembered)",
     });
+  };
+
+  // 1. Already here? All the lines are matched against the books together (match.ts).
+  const matches = matchRows(rows, keys, new Set(rows.flatMap((r, i) => (holds.has(r.index) ? [i] : []))), {
+    accountId: ctx.accountId,
+    existing: ctx.existing,
+    bills: ctx.bills,
+    // Looks like a transfer if it says so, or if a rule you taught it knows this name is a transfer (so a layout that
+    // drops the bank's wording, leaving just "JANE A/L DOE", is still recognised).
+    transferLike: (row) => {
+      const norm = normalizeName(row.description);
+      return rules.some((r) => r.kind === "transfer" && norm.includes(normalizeName(r.pattern))) || (!QR_PAYMENT.test(norm) && TRANSFER_WORDS.test(norm));
+    },
+    payeeOf: rulePattern,
+  });
+  const entryById = new Map(ctx.existing.map((e) => [e.id, e]));
+  const parts = new Map<number, number>(); // entry id -> how many lines stand for it
+  for (const m of matches.values()) parts.set(m.entryId, (parts.get(m.entryId) ?? 0) + 1);
+
+  const alreadyIn = (row: StatementRow, match: Match): Proposal => {
+    const base = { ...blank(row), kind: "skip" as const, source: "duplicate" as const, match };
+    if (match.kind === "imported") return { ...base, confidence: "high", reason: "Already imported from this statement" };
+    const entry = entryById.get(match.entryId)!;
+    if (match.kind === "adds-up") {
+      const name = entry.item?.trim() ? `"${entry.item.trim()}"` : "an entry";
+      return {
+        ...base,
+        asNew: propose(row),
+        // The amounts add up, but only you know whether it is the same payment, so it asks for a look.
+        confidence: "low",
+        reason: `Possibly already in your books: ${parts.get(match.entryId)} lines add up to ${name}, ${formatRM(entry.amount)} on ${dayLabel(entry.date)}`,
+      };
+    }
+    const card = match.by === "card" ? " (compared with the day the card was used)" : "";
+    return { ...base, asNew: propose(row), confidence: "high", reason: `Looks like the ${entry.type} you already recorded on ${dayLabel(entry.date)}${card}` };
+  };
+
+  return rows.map((row, i): ClassifiedRow => {
+    const match = matches.get(i);
+    const hold = holds.get(row.index);
+    const proposal: Proposal =
+      match?.kind === "imported" || (match && !hold)
+        ? alreadyIn(row, match)
+        : hold
+          ? { ...blank(row), kind: "skip", source: "hold", confidence: "high", reason: hold }
+          : propose(row);
+    // A line with no identifiable payee gets a group of its own, so correcting it never touches another line.
+    return { ...row, key: keys[i], group: rulePattern(row.description) || `line-${row.index}`, proposal };
   });
 }
