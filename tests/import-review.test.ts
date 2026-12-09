@@ -57,7 +57,7 @@ function memory(): DraftStore & { data: Map<string, string> } {
   return { data, getItem: (k) => data.get(k) ?? null, setItem: (k, v) => void data.set(k, v), removeItem: (k) => void data.delete(k) };
 }
 const draft = (fp: string): Draft => ({
-  v: 2, fp, savedAt: "2026-11-24T10:00:00.000Z", fileName: "may.pdf", accountId: 2, startDate: "", setOpening: true, filter: "attention",
+  v: 2, fp, savedAt: new Date().toISOString(), fileName: "may.pdf", accountId: 2, startDate: "", setOpening: true, filter: "attention",
   preview: { ok: true }, rows: [{ key: "r1", amount: -100, index: 0, kind: "expense", item: "Lunch" }],
 });
 
