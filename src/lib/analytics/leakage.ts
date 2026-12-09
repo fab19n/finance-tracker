@@ -12,6 +12,7 @@ import {
   type BudgetCategory,
   type FlowRow,
 } from "./summary";
+import { categoryVsUsual, previousMonths } from "./usual";
 
 /**
  * The leak detector. Every rule is a plain function over rows: it returns the evidence it saw, how
@@ -106,8 +107,6 @@ export type LeakInput = {
 // --- tunable thresholds (sen unless noted) ------------------------------------
 const CREEP_RATIO = 1.25; // spend this far above the usual pace
 const CREEP_MIN_EXCESS = 5_000; // ...and at least RM 50 above it
-const CREEP_MIN_DAY = 5; // too early in the month to compare before this
-const CREEP_MIN_COMPARABLE = 0.2; // by-now history must be >=20% of a usual month to be comparable
 const FREQUENT_MIN_COUNT = 12; // times in 90 days
 const FREQUENT_MAX_AVG = 3_000; // "small" = average under RM 30
 const FREQUENT_MIN_TOTAL = 30_000; // ...but at least RM 300 in 90 days
@@ -130,13 +129,6 @@ const SEV_RANK: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
 const MS_DAY = 86_400_000;
 const daysBetween = (a: string, b: string) => Math.round((Date.parse(b) - Date.parse(a)) / MS_DAY);
 const shiftDay = (iso: string, d: number) => new Date(Date.parse(iso) + d * MS_DAY).toISOString().slice(0, 10);
-const prevMonths = (month: string, n: number) => {
-  const [y, m] = month.split("-").map(Number);
-  return Array.from({ length: n }, (_, i) => {
-    const d = new Date(Date.UTC(y, m - 1 - (i + 1), 1));
-    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
-  });
-};
 const dayOf = (iso: string) => Number(iso.slice(8, 10));
 const monthOf = (iso: string) => iso.slice(0, 7);
 
@@ -177,42 +169,25 @@ export function detectLeaks(input: LeakInput): Insight[] {
   const recurring = detectRecurring(rows, today);
   const recurringKeys = new Set([...recurring.map((r) => r.item.toLowerCase()), ...(input.billItems ?? []).map((b) => b.trim().toLowerCase())]);
 
-  // Earlier months the data covers from day 1. A month recorded only from the 26th would look like a month in which
-  // little was spent, and make this month look like a creep, so a half-recorded month is never a baseline.
-  const dataStart = periodRows.reduce((first, r) => (r.date < first ? r.date : first), `${month}-31`);
-  const monthsWithData = prevMonths(month, 3).filter((m) => dataStart <= `${m}-01` && periodRows.some((r) => monthOf(r.date) === m));
-
   // 1. Category creep ---------------------------------------------------------
   // Like-for-like: spend in days 1..today vs what you usually spent by this day in earlier months.
   // (Linear extrapolation would call a single rent payment on the 1st "244% above usual".)
-  if (day >= CREEP_MIN_DAY && monthsWithData.length >= 2) {
-    type Cat = { id: number | null; name: string; icon: string; full: Map<string, number>; toDate: Map<string, number>; now: FlowRow[] };
-    const byCat = new Map<string, Cat>();
-    for (const r of periodExpenses) {
-      const c: Cat = byCat.get(r.categoryName) ?? { id: r.categoryId, name: r.categoryName, icon: r.categoryIcon, full: new Map(), toDate: new Map(), now: [] };
-      const m = monthOf(r.date);
-      c.full.set(m, (c.full.get(m) ?? 0) + r.amount);
-      if (dayOf(r.date) <= day) c.toDate.set(m, (c.toDate.get(m) ?? 0) + r.amount);
-      if (m === month) c.now.push(r);
-      byCat.set(r.categoryName, c);
-    }
-    for (const c of byCat.values()) {
-      const usualFull = mean(monthsWithData.map((m) => c.full.get(m) ?? 0));
-      const usualByNow = mean(monthsWithData.map((m) => c.toDate.get(m) ?? 0));
-      const soFar = c.toDate.get(month) ?? 0;
+  // The comparison itself (usual.ts) is shared with the Insights "Against your usual" chart, so the two cannot disagree.
+  const usual = categoryVsUsual(periodRows, month, day);
+  const monthsWithData = usual.baselines;
+  if (usual.ready) {
+    for (const c of usual.categories) {
+      const { soFar, usualByNow, usualFull, delta: excess, comparable } = c;
       if (usualFull <= 0 || soFar <= 0) continue;
-      const excess = soFar - usualByNow;
-      // When history says little is normally spent by now (bills paid later in the month),
-      // only speak up if this month has already beaten a whole usual month.
-      const comparable = usualByNow >= usualFull * CREEP_MIN_COMPARABLE || soFar > usualFull;
       if (!comparable || soFar < usualByNow * CREEP_RATIO || excess < CREEP_MIN_EXCESS) continue;
       const endsNear = soFar + Math.max(0, usualFull - usualByNow);
-      const biggest = c.now.reduce((a, b) => (b.amount > a.amount ? b : a), c.now[0]);
+      const now = periodExpenses.filter((r) => r.categoryName === c.name && monthOf(r.date) === month);
+      const biggest = now.reduce((a, b) => (b.amount > a.amount ? b : a), now[0]);
       const ratio = usualByNow > 0 ? soFar / usualByNow : Infinity;
       const href = c.id ? entriesOf(c.id) : undefined;
       // One or two entries, one of them dominant: a single big purchase, not a habit. Flag it, but don't
       // annualise it into a "saving" - that would multiply a one-off by twelve.
-      if (c.now.length <= 2 && biggest.amount >= soFar * 0.7) {
+      if (now.length <= 2 && biggest.amount >= soFar * 0.7) {
         out.push({
           id: `oneoff-${c.name}`,
           kind: "category_creep",
@@ -356,7 +331,7 @@ export function detectLeaks(input: LeakInput): Insight[] {
   }
 
   // 5. Wants heavier than the 30% guide (last completed month with income) -----
-  const [lastMonth] = prevMonths(month, 1);
+  const [lastMonth] = previousMonths(month, 1);
   const lastIncome = monthTotals(periodRows, lastMonth).income;
   if (lastIncome > 0) {
     const wants = sum(periodExpenses.filter((r) => monthOf(r.date) === lastMonth && r.nature === "want").map((r) => r.amount));
