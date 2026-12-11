@@ -22,6 +22,8 @@ export type AppSettings = {
   variableAllowance: number;
   /** Cushion kept in the main account on top of bills + allowance, sen. */
   cycleBuffer: number;
+  /** What you mean to put aside each pay cycle, sen: your budgets are checked against pay minus bills minus this. 0 = not set. */
+  savingsGoal: number;
   /** What your savings account pays today, % p.a. */
   savingsRatePct: number;
   /** The most you mean to spend in a day, sen: Home colours each day against it. 0 = not set. */
@@ -45,6 +47,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   expectedIncome: 0,
   variableAllowance: 0,
   cycleBuffer: 10_000, // RM 100
+  savingsGoal: 0,
   savingsRatePct: 0.25,
   dailyLimit: 0,
   dailyLeftOutCategories: [],
@@ -65,6 +68,7 @@ export async function getSettings(): Promise<AppSettings> {
       case "expectedIncome":
       case "variableAllowance":
       case "cycleBuffer":
+      case "savingsGoal":
       case "savingsRatePct":
       case "dailyLimit": {
         const n = Number(value);

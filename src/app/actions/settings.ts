@@ -7,7 +7,10 @@ import { z } from "zod";
 import { getDb } from "@/db/client";
 import { accounts, categories } from "@/db/schema";
 import { MAX_AMOUNT_MESSAGE, withinLimit } from "@/lib/limits";
-import { parseSen } from "@/lib/money";
+import { todayISO } from "@/lib/dates";
+import { formatRM, parseSen } from "@/lib/money";
+import { getBudgetCheck } from "@/lib/queries/budget-check";
+import { getPlan } from "@/lib/queries/plan";
 import { getSettings, setSetting } from "@/lib/settings";
 import { savedParams, withParams, type SavedKey } from "@/lib/saved-notice";
 import { settingsHref, type SettingsTab } from "@/lib/settings-tabs";
@@ -114,7 +117,18 @@ export async function saveCategory(formData: FormData): Promise<void> {
   } else {
     db.insert(categories).values({ icon: "•", ...row, sortOrder: 99 }).run();
   }
-  done(undefined, "categories", { key: "category" });
+  done(undefined, "categories", { key: "category", note: budget !== null && v.type === "expense" ? await fitNote() : undefined });
+}
+
+/** After a budget is saved: a warning when the budgets no longer fit the money. Never stops the save. */
+async function fitNote(): Promise<string | undefined> {
+  try {
+    const { fit } = await getBudgetCheck(await getPlan(todayISO()));
+    if (fit.state !== "over") return undefined;
+    return `Your budgets now add up to ${formatRM(-fit.gap)} more than your pay leaves after bills${fit.goal > 0 ? " and your savings goal" : ""}. "Do my budgets fit?" above shows where to trim.`;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function toggleCategoryArchived(formData: FormData): Promise<void> {
@@ -170,6 +184,7 @@ const CycleSettingsInput = z.object({
   expectedIncome: z.string().optional(),
   variableAllowance: z.string().optional(),
   cycleBuffer: z.string().optional(),
+  savingsGoal: z.string().optional(),
   savingsRatePct: z.coerce.number().min(0).max(15),
   dailyLimit: z.string().optional(),
 });
@@ -188,8 +203,9 @@ export async function saveCycleSettings(formData: FormData): Promise<void> {
   const allowance = rmOrZero(v.variableAllowance);
   const buffer = rmOrZero(v.cycleBuffer);
   const daily = rmOrZero(v.dailyLimit);
-  if (income === null || allowance === null || buffer === null || daily === null) done("One of the RM amounts isn't valid", "payday");
-  if (![income, allowance, buffer, daily].every((n) => withinLimit(n!))) done(MAX_AMOUNT_MESSAGE, "payday");
+  const goal = rmOrZero(v.savingsGoal);
+  if (income === null || allowance === null || buffer === null || daily === null || goal === null) done("One of the RM amounts isn't valid", "payday");
+  if (![income, allowance, buffer, daily, goal].every((n) => withinLimit(n!))) done(MAX_AMOUNT_MESSAGE, "payday");
   await setSetting("paydayDay", v.paydayDay);
   await setSetting("expectedIncome", income!);
   await setSetting("variableAllowance", allowance!);
@@ -197,6 +213,7 @@ export async function saveCycleSettings(formData: FormData): Promise<void> {
   await setSetting("savingsRatePct", v.savingsRatePct);
   // Blank turns the daily limit off; a form without the field at all leaves it as it was.
   if (v.dailyLimit !== undefined) await setSetting("dailyLimit", daily!);
+  if (v.savingsGoal !== undefined) await setSetting("savingsGoal", goal!);
   // The categories the daily limit skips are checkboxes, and none ticked sends nothing: this hidden field says the list
   // was on the form, so "none" can be told from "not asked".
   if (formData.has("dailyLeftOutList")) {

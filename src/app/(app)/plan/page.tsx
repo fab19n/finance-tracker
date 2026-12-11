@@ -6,6 +6,7 @@ import { AccountChips } from "@/components/AccountChips";
 import { AccountCycleCard } from "@/components/plan/AccountCycleCard";
 import { AccountOutlookCard } from "@/components/plan/AccountOutlookCard";
 import { BillChecklist } from "@/components/plan/BillChecklist";
+import { BudgetFitCard } from "@/components/plan/BudgetFitCard";
 import { PaydayCard } from "@/components/plan/PaydayCard";
 import { SalaryForm } from "@/components/plan/SalaryForm";
 import { PaydayPlanner } from "@/components/plan/PaydayPlanner";
@@ -22,6 +23,7 @@ import { planPayday } from "@/lib/plan/payday";
 import { billsPaidFrom, safeToSpend } from "@/lib/plan/safe";
 import { paydayStatement } from "@/lib/plan/statement";
 import { getAccountBalances } from "@/lib/queries/accounts";
+import { getBudgetCheck } from "@/lib/queries/budget-check";
 import { qs, type SearchParams } from "@/lib/queries/filters";
 import { getPlan } from "@/lib/queries/plan";
 import { setupFacts } from "@/lib/setup";
@@ -38,7 +40,7 @@ export default async function PlanPage({ searchParams }: { searchParams: Promise
   const today = todayISO();
   const [plan, balances] = await Promise.all([getPlan(today), getAccountBalances(true)]);
   const { cycle, safe, roles, planner } = plan;
-  const anyEntry = await listTransactions({ limit: 1 });
+  const [anyEntry, budgetCheck] = await Promise.all([listTransactions({ limit: 1 }), getBudgetCheck(plan)]);
   const facts = setupFacts({ accounts: balances, hasSalary: plan.hasSalary, expectedIncome: plan.settings.expectedIncome, hasEntries: anyEntry.length > 0 });
   // Before pay is known and a spending account is chosen, "bills + allowance + buffer" against a pay of RM 0 would read as a
   // deficit (the default buffer alone does). There is nothing to plan yet, so say so instead of showing a red alert.
@@ -182,6 +184,8 @@ export default async function PlanPage({ searchParams }: { searchParams: Promise
             }
           />
           <SavingsCheck flows={plan.flows} rolesConfigured={!!(roles.spending && roles.savings)} hasSalary={plan.hasSalary} planned={split ? split.moveToSavings : null} />
+          {/* Budgets are for the whole book, so the check sits out the one-account view. */}
+          <BudgetFitCard check={budgetCheck} />
           {billsSection}
         </div>
       )}

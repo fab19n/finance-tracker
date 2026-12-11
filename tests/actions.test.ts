@@ -253,6 +253,18 @@ describe("settings actions", () => {
     expect(await redirected(saveCycleSettings(fd({ paydayDay: "99", savingsRatePct: "2.5" })))).toMatch(/^\/settings\?tab=payday&error=/);
   });
 
+  it("saves the savings goal, and warns when a saved budget no longer fits pay - bills - goal", async () => {
+    const { saveCategory, saveCycleSettings } = await import("@/app/actions/settings");
+    await redirected(saveCycleSettings(fd({ paydayDay: "26", savingsRatePct: "2.5", expectedIncome: "3000", cycleBuffer: "100", savingsGoal: "800" })));
+    expect(h.db.select().from(settingsTable).all().find((s) => s.key === "savingsGoal")?.value).toBe("80000");
+    // 3,000 - 800 - 100 leaves 2,100 for budgets: 1,500 fits without a word, 2,500 more on top does not.
+    const fits = await redirected(saveCategory(fd({ name: "Groceries2", type: "expense", nature: "need", monthlyBudget: "1500" })));
+    expect(fits).toBe("/settings?tab=categories&saved=category");
+    const over = readable(await redirected(saveCategory(fd({ name: "Gadgets", type: "expense", nature: "want", monthlyBudget: "2500" }))));
+    expect(over).toContain("saved=category");
+    expect(over).toMatch(/RM.1,900\.00 more than your pay leaves after bills and your savings goal/);
+  });
+
   it("income categories never keep a budget", async () => {
     const { saveCategory } = await import("@/app/actions/settings");
     await redirected(saveCategory(fd({ name: "Rental income", type: "income", nature: "saving", monthlyBudget: "999" })));

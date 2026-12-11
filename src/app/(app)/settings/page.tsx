@@ -32,6 +32,8 @@ import { formatRM, formatRMWhole, senToInput } from "@/lib/money";
 import { getAccountBalances } from "@/lib/queries/accounts";
 import type { SearchParams } from "@/lib/queries/filters";
 import { getPlan } from "@/lib/queries/plan";
+import { getBudgetCheck } from "@/lib/queries/budget-check";
+import { BudgetFitCard } from "@/components/plan/BudgetFitCard";
 import { listCategories, type CategoryWithUsage } from "@/lib/queries/reference";
 import { getSettings } from "@/lib/settings";
 import { parseSettingsTab, settingsHref, SETTINGS_TABS } from "@/lib/settings-tabs";
@@ -231,6 +233,12 @@ function AccountsTab({ accounts }: { accounts: Account[] }) {
 /** A budget as the board prints it: whole ringgit when it is one ("RM 1,100"), else with the sen. */
 const budgetText = (sen: number) => (sen % 100 === 0 ? formatRMWhole(sen) : formatRM(sen));
 
+/** The budgets against the money, above the expense categories where the budgets are set. */
+async function SettingsBudgetFit() {
+  const check = await getBudgetCheck(await getPlan(todayISO()));
+  return <BudgetFitCard check={check} showLive={false} editHref={null} />;
+}
+
 function CategoriesTab({ categories, kind }: { categories: CategoryWithUsage[]; kind: "expense" | "income" }) {
   const shown = categories.filter((c) => c.type === kind).sort((a, b) => a.sortOrder - b.sortOrder);
   return (
@@ -249,6 +257,7 @@ function CategoriesTab({ categories, kind }: { categories: CategoryWithUsage[]; 
           </Link>
         ))}
       </nav>
+      {kind === "expense" && <SettingsBudgetFit />}
       <section aria-labelledby="cats-h" className="space-y-2">
         <h2 id="cats-h" className="h2 px-1">
           {kind === "expense" ? "Expense categories" : "Income categories"}
@@ -400,6 +409,24 @@ async function PaydayTab({ settings, accounts, categories }: { settings: AppSett
             <span className="label">Expected salary (RM)</span>
             <input name="expectedIncome" inputMode="decimal" defaultValue={settings.expectedIncome ? senToInput(settings.expectedIncome) : ""} placeholder="e.g. 5400" className="input" />
           </label>
+        </div>
+        {/* The budget check on Plan and Categories links here when no goal is set. */}
+        <div id="savings-goal" className="scroll-mt-4">
+          <label>
+            <span className="label">Savings goal each pay cycle (RM)</span>
+            <input
+              name="savingsGoal"
+              inputMode="decimal"
+              defaultValue={settings.savingsGoal ? senToInput(settings.savingsGoal) : ""}
+              placeholder="e.g. 800"
+              className="input"
+              aria-describedby="savings-goal-help"
+            />
+          </label>
+          <p id="savings-goal-help" className="sub mt-1.5">
+            Your budgets are checked against your pay minus your bills, this goal and the buffer, so they can&apos;t quietly add up to
+            more than you have. Leave it blank to check against pay and bills only.
+          </p>
         </div>
         {/* Home's "Set a daily limit" and "Change limit" links land here. */}
         <div id="daily-limit" className="scroll-mt-4">

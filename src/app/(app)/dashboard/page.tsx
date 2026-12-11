@@ -61,6 +61,7 @@ import {
 import { initials } from "@/lib/initials";
 import { formatPct, formatRM, formatRMWhole } from "@/lib/money";
 import { asBillTxs, evaluateBills, toBudgetBills } from "@/lib/plan/bills";
+import { getBudgetCheck } from "@/lib/queries/budget-check";
 import { currentCycle, cycleLabel } from "@/lib/plan/cycle";
 import { getAccountBalances } from "@/lib/queries/accounts";
 import { listFlowRows } from "@/lib/queries/analytics";
@@ -234,6 +235,9 @@ export default async function DashboardPage({ searchParams }: { searchParams: Pr
   const heroSign = heroSen < 0 && (left || accountChoice || !hasPay) ? "−" : accountChoice && heroSen > 0 ? "+" : "";
   const overBudget = !accountChoice && isCurrent ? [...budgets].filter((b) => b.status === "over").sort((a, b) => b.spent - b.budget - (a.spent - a.budget))[0] : undefined;
   const budgetDaysLeft = isCurrent && !payOverdue ? daysLeft : null;
+  // During a pay cycle: what each budget can still take and keep the savings goal (the Plan's "Do my budgets fit?" maths).
+  const live = left && budgets.length > 0 ? (await getBudgetCheck(left)).live : null;
+  const cut = live?.state === "short" ? live : null;
 
   // The accounts beside the hero from md up: Main first, then Savings, then the rest; investments have their own page.
   const rank = (a: { purpose: string | null }) => (a.purpose === "spending" ? 0 : a.purpose === "savings" ? 1 : 2);
@@ -628,6 +632,17 @@ export default async function DashboardPage({ searchParams }: { searchParams: Pr
                   </span>
                 )}
               </div>
+              {cut && (
+                <p className="banner banner-warn mb-3 text-[13px]">
+                  <span className="min-w-0">
+                    <b>Budgets run past your goal.</b> They still allow {formatRMWhole(cut.budgetsLeft)}, but{" "}
+                    {cut.available > 0 ? `only ${formatRMWhole(cut.available)}` : "nothing more"} keeps your savings goal.{" "}
+                    <Link href="/plan#fit-h" className="font-extrabold underline underline-offset-2">
+                      See the check
+                    </Link>
+                  </span>
+                </p>
+              )}
               {/* One list on every size: a round disc, the name and "RM 640 of 700", a thin bar with the even-pace tick. */}
               <ul className="space-y-3.5">
                 {budgets.map((b) => {
@@ -653,6 +668,14 @@ export default async function DashboardPage({ searchParams }: { searchParams: Pr
                           {note && <span className={`pill mt-1.5 !py-0.5 ${BUDGET_PILL[b.settled && b.status === "ok" ? "ok" : b.status]}`}>{note}</span>}
                         </span>
                       </Link>
+                      {(() => {
+                        const l = cut?.byCategory.get(b.categoryId);
+                        return l && l.left > 0 ? (
+                          <p className="sub mt-1 pl-12 !text-[11.5px]">
+                            <b className="num text-foreground">{formatRMWhole(l.onGoal)}</b> to keep your goal · budget leaves {formatRMWhole(l.left)}
+                          </p>
+                        ) : null;
+                      })()}
                     </li>
                   );
                 })}
