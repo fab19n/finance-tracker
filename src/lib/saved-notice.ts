@@ -13,6 +13,7 @@ export const SAVED = {
   accountArchived: "Account archived.",
   accountRestored: "Account restored.",
   category: "Category saved.",
+  budgets: "Budgets updated.",
   categoryArchived: "Category archived.",
   categoryRestored: "Category restored.",
   payday: "Payday settings saved.",

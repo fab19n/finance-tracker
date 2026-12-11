@@ -112,7 +112,7 @@ export default async function PlanPage({ searchParams }: { searchParams: Promise
           {error}
         </p>
       )}
-      <SavedNotice saved={sp.saved} />
+      <SavedNotice saved={sp.saved} note={sp.note} />
 
       {/* The whole plan, or one account on its own (each chip shows its real balance now). */}
       <AccountChips label="Show one account" accounts={chips} selectedId={accountChoice?.id ?? null} allHref="/plan" />

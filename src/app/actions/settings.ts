@@ -12,6 +12,7 @@ import { formatRM, parseSen } from "@/lib/money";
 import { getBudgetCheck } from "@/lib/queries/budget-check";
 import { getPlan } from "@/lib/queries/plan";
 import { getSettings, setSetting } from "@/lib/settings";
+import { safeBackPath } from "@/lib/back";
 import { savedParams, withParams, type SavedKey } from "@/lib/saved-notice";
 import { settingsHref, type SettingsTab } from "@/lib/settings-tabs";
 
@@ -129,6 +130,31 @@ async function fitNote(): Promise<string | undefined> {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * "Set" / "Set all" on the budget check's suggested changes. Each `pick` is "categoryId:amountSen". The suggestions are worked
+ * out again here and a pick is applied only if it is STILL the suggestion for that category: a page left open while an entry
+ * or a budget changed must not write out-of-date figures. All or nothing, in one transaction; then back to `back`.
+ */
+export async function applyBudgetSuggestions(formData: FormData): Promise<void> {
+  const back = safeBackPath(formData.get("back")) ?? "/plan";
+  const fail = (error: string): never => {
+    revalidatePath("/", "layout");
+    redirect(withParams(back, { error }));
+  };
+  const picks = formData.getAll("pick").map((v) => String(v).split(":").map(Number));
+  if (picks.length === 0 || picks.length > 50 || picks.some((p) => p.length !== 2 || !p.every(Number.isSafeInteger))) fail("Nothing to change");
+  const { fit } = await getBudgetCheck(await getPlan(todayISO()));
+  const current = new Map(fit.rows.filter((r) => r.suggested !== null).map((r) => [r.categoryId, r]));
+  if (picks.some(([id, amount]) => current.get(id)?.suggested !== amount)) fail("The figures changed since the page loaded. Look at the suggestions again.");
+  const db = await getDb();
+  db.transaction((tx) => {
+    for (const [id, amount] of picks) tx.update(categories).set({ monthlyBudget: amount }).where(eq(categories.id, id)).run();
+  });
+  const note = picks.map(([id, amount]) => `${current.get(id)!.name} is now ${formatRM(amount)}`).join(", ") + ".";
+  revalidatePath("/", "layout");
+  redirect(withParams(back, savedParams("budgets", note)));
 }
 
 export async function toggleCategoryArchived(formData: FormData): Promise<void> {

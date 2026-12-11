@@ -236,7 +236,7 @@ const budgetText = (sen: number) => (sen % 100 === 0 ? formatRMWhole(sen) : form
 /** The budgets against the money, above the expense categories where the budgets are set. */
 async function SettingsBudgetFit() {
   const check = await getBudgetCheck(await getPlan(todayISO()));
-  return <BudgetFitCard check={check} showLive={false} editHref={null} />;
+  return <BudgetFitCard check={check} showLive={false} editHref={null} back="/settings?tab=categories" />;
 }
 
 function CategoriesTab({ categories, kind }: { categories: CategoryWithUsage[]; kind: "expense" | "income" }) {

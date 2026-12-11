@@ -265,6 +265,45 @@ describe("settings actions", () => {
     expect(over).toMatch(/RM.1,900\.00 more than your pay leaves after bills and your savings goal/);
   });
 
+  it("sets the suggested budgets, and refuses a suggestion that is no longer current without changing anything", async () => {
+    const { saveCategory, saveCycleSettings, applyBudgetSuggestions } = await import("@/app/actions/settings");
+    const { getBudgetCheck } = await import("@/lib/queries/budget-check");
+    const { getPlan } = await import("@/lib/queries/plan");
+    const { todayISO } = await import("@/lib/dates");
+    await redirected(saveCycleSettings(fd({ paydayDay: "26", savingsRatePct: "2.5", expectedIncome: "3000", cycleBuffer: "100", savingsGoal: "800" })));
+    await redirected(saveCategory(fd({ name: "Groceries2", type: "expense", nature: "need", monthlyBudget: "1500" })));
+    await redirected(saveCategory(fd({ name: "Gadgets", type: "expense", nature: "want", monthlyBudget: "2500" })));
+    const budgetOf = (name: string) => h.db.select().from(categories).all().find((c) => c.name === name)!.monthlyBudget;
+
+    const { fit } = await getBudgetCheck(await getPlan(todayISO()));
+    const trims = fit.rows.filter((r) => r.suggested !== null);
+    expect(trims.length).toBe(2);
+
+    // A pick that isn't the current suggestion: refused, back to the page with an error, and nothing written.
+    const stale = new FormData();
+    stale.append("back", "/plan");
+    stale.append("pick", `${trims[0].categoryId}:${trims[0].suggested! + 1000}`);
+    stale.append("pick", `${trims[1].categoryId}:${trims[1].suggested}`);
+    expect(readable(await redirected(applyBudgetSuggestions(stale)))).toMatch(/^\/plan\?error=The figures changed/);
+    expect(budgetOf("Gadgets")).toBe(250000);
+    expect(budgetOf("Groceries2")).toBe(150000);
+
+    const all = new FormData();
+    all.append("back", "/settings?tab=categories");
+    for (const t of trims) all.append("pick", `${t.categoryId}:${t.suggested}`);
+    const to = readable(await redirected(applyBudgetSuggestions(all)));
+    expect(to).toMatch(/^\/settings\?tab=categories&saved=budgets&note=/);
+    for (const t of trims) expect(h.db.select().from(categories).all().find((c) => c.id === t.categoryId)!.monthlyBudget).toBe(t.suggested);
+    const after = await getBudgetCheck(await getPlan(todayISO()));
+    expect(after.fit.state).not.toBe("over");
+
+    // A forged "back" never leaves the app.
+    const forged = new FormData();
+    forged.append("back", "//evil.example");
+    forged.append("pick", "1:100");
+    expect(await redirected(applyBudgetSuggestions(forged))).toMatch(/^\/plan\?error=/);
+  });
+
   it("income categories never keep a budget", async () => {
     const { saveCategory } = await import("@/app/actions/settings");
     await redirected(saveCategory(fd({ name: "Rental income", type: "income", nature: "saving", monthlyBudget: "999" })));

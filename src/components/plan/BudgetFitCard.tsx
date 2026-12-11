@@ -1,6 +1,9 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { ActionForm } from "@/components/ActionForm";
 import { Money } from "@/components/Money";
+import { SubmitButton } from "@/components/SubmitButton";
+import { applyBudgetSuggestions } from "@/app/actions/settings";
 import { formatRM, formatRMWhole } from "@/lib/money";
 import { fitHeadline, liveHeadline } from "@/lib/plan/budget-fit-text";
 import type { BudgetCheck } from "@/lib/queries/budget-check";
@@ -14,7 +17,18 @@ const LINK = "font-extrabold text-accent-strong underline-offset-2 hover:underli
  * budgets ask of it), with trims that would make it fit; under it, during a pay cycle, what each budget can still take
  * without eating into the goal. `showLive` is off where the live limits are shown elsewhere.
  */
-export function BudgetFitCard({ check, showLive = true, editHref = "/settings?tab=categories" }: { check: BudgetCheck; showLive?: boolean; editHref?: string | null }) {
+export function BudgetFitCard({
+  check,
+  showLive = true,
+  editHref = "/settings?tab=categories",
+  back = "/plan",
+}: {
+  check: BudgetCheck;
+  showLive?: boolean;
+  editHref?: string | null;
+  /** Where "Set" returns to (this page, with no #fragment: the notice is added as a query). */
+  back?: string;
+}) {
   const { fit, live } = check;
   if (!check.hasBudgets) {
     return (
@@ -109,19 +123,37 @@ export function BudgetFitCard({ check, showLive = true, editHref = "/settings?ta
           <p className="label !mb-0">To fit, change</p>
           <ul className="rows">
             {trims.map((r) => (
-              <li key={r.categoryId} className="flex flex-col justify-center py-2">
-                <span className="flex items-baseline justify-between gap-3">
-                  <span className="min-w-0 truncate text-[13.5px] font-bold">{r.name}</span>
-                  <span className="num shrink-0 text-[13px] font-bold">
+              <li key={r.categoryId} className="flex items-center gap-3 py-2">
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="text-[13.5px] font-bold">{r.name}</span>
+                  <span className="num text-[13px] font-bold">
                     <span className="sr-only">from </span>
                     <span className="text-muted line-through">{formatRMWhole(r.budget)}</span> <span aria-hidden>→</span>
                     <span className="sr-only"> to </span> {formatRMWhole(r.suggested!)}
                   </span>
+                  {r.usual !== null && <span className="sub">You usually spend {formatRMWhole(r.usual + r.billPart)}</span>}
                 </span>
-                {r.usual !== null && <span className="sub">You usually spend {formatRMWhole(r.usual + r.billPart)}</span>}
+                <ActionForm action={applyBudgetSuggestions} className="shrink-0">
+                  <input type="hidden" name="back" value={back} />
+                  <input type="hidden" name="pick" value={`${r.categoryId}:${r.suggested}`} />
+                  <SubmitButton className="btn btn-sm" pendingLabel="Setting..." aria-label={`Set ${r.name} to ${formatRMWhole(r.suggested!)}`}>
+                    Set
+                  </SubmitButton>
+                </ActionForm>
               </li>
             ))}
           </ul>
+          {trims.length > 1 && (
+            <ActionForm action={applyBudgetSuggestions}>
+              <input type="hidden" name="back" value={back} />
+              {trims.map((r) => (
+                <input key={r.categoryId} type="hidden" name="pick" value={`${r.categoryId}:${r.suggested}`} />
+              ))}
+              <SubmitButton className="btn-primary w-full" pendingLabel="Setting...">
+                Set all {trims.length}
+              </SubmitButton>
+            </ActionForm>
+          )}
         </div>
       )}
 
